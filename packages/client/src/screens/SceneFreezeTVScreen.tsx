@@ -326,13 +326,36 @@ export default function SceneFreezeTVScreen({ hostIP }: Props) {
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-9 space-y-4">
-          {ch ? (
+          {/* Stage 1: Dedicated black waiting screen — YouTube iframe MUST NOT be created or mounted */}
+          {(sfState.fsmState === 'ENTERING_TIMESTAMP'
+            || sfState.fsmState === 'SELECTING_CHALLENGE'
+            || sfState.fsmState === 'STARTING_GAME'
+            || !ch?.youtubeVideoId
+            || ch.timestampSeconds === null) ? (
+            <div className="aspect-video rounded-2xl bg-black border border-white/15 shadow-2xl flex flex-col items-center justify-center text-center p-8 gap-4 select-none">
+              <div className="px-4 py-1.5 rounded-full bg-amber-400/15 border border-amber-400/35 text-xs font-black uppercase tracking-[0.25em] text-amber-300">
+                MalluGamez • Guess the Movie
+              </div>
+              <div className="text-5xl">🎬</div>
+              <div className="space-y-2 max-w-lg">
+                <p className="text-sm font-bold uppercase tracking-widest text-indigo-300">
+                  {sfState.activePlayerName || 'Player'}’s Turn
+                </p>
+                <h2 className="text-2xl md:text-3xl font-black text-white">
+                  Waiting for {sfState.activePlayerName || 'active player'} to select a timestamp
+                </h2>
+                <p className="text-xs text-white/50">
+                  Enter any HH:MM:SS timestamp on your mobile phone. No movie is loaded until the timestamp is locked!
+                </p>
+              </div>
+            </div>
+          ) : (
             <YouTubeFramePlayer
+              key={challengeKey}
               videoId={ch.youtubeVideoId}
               timestampSeconds={ch.timestampSeconds}
               challengeKey={challengeKey}
               guessMaskEnabled={sfState.fsmState !== 'SHOWING_RESULT'}
-              waitingTimestampLabel={`Waiting for ${sfState.activePlayerName || 'active player'} to enter HH:MM:SS on their phone…`}
               onStatusChange={(status, meta) => {
                 sock.emit('scene-freeze:video-status', {
                   sessionId: sfState.sessionId,
@@ -350,10 +373,6 @@ export default function SceneFreezeTVScreen({ hostIP }: Props) {
                 });
               }}
             />
-          ) : (
-            <div className="aspect-video rounded-2xl bg-black/50 border border-white/10 flex items-center justify-center">
-              <p className="text-white/50 font-semibold">Preparing next movie…</p>
-            </div>
           )}
 
           {sfState.fsmState === 'ENTERING_TIMESTAMP' && (

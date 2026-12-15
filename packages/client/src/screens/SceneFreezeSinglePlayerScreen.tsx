@@ -361,13 +361,27 @@ export default function SceneFreezeSinglePlayerScreen() {
           </div>
         )}
 
-        {solo.challenge && (
+        {/* Stage 1: Do NOT mount YouTube iframe while player is entering timestamp */}
+        {(solo.stage === 'ENTERING_TIMESTAMP' || !solo.challenge?.youtubeVideoId || solo.challenge.timestampSeconds === null) ? (
+          <div className="aspect-video rounded-2xl bg-black border border-white/15 shadow-2xl flex flex-col items-center justify-center text-center p-8 gap-3 select-none">
+            <div className="px-4 py-1 rounded-full bg-amber-400/15 border border-amber-400/35 text-xs font-black uppercase tracking-[0.2em] text-amber-300">
+              MalluGamez • Guess the Movie
+            </div>
+            <div className="text-5xl">🎬</div>
+            <h2 className="text-2xl font-black text-white">
+              Waiting for {solo.playerName} to select a timestamp
+            </h2>
+            <p className="text-xs text-white/50 max-w-md">
+              Enter any HH:MM:SS timestamp below. The YouTube frame will load behind a curtain only after you submit!
+            </p>
+          </div>
+        ) : (
           <YouTubeFramePlayer
+            key={`${solo.sessionId}_${solo.challenge.challengeId}`}
             videoId={solo.challenge.youtubeVideoId}
             timestampSeconds={solo.challenge.timestampSeconds}
             challengeKey={`${solo.sessionId}_${solo.challenge.challengeId}`}
             guessMaskEnabled={solo.stage !== 'SHOWING_RESULT'}
-            waitingTimestampLabel="Movie selected! Enter HH:MM:SS below to jump straight to that frame…"
             onStatusChange={(status, meta) => {
               if (status === 'metadata_ready' && meta?.durationSeconds) {
                 reportMetadata(meta.durationSeconds);

@@ -196,17 +196,11 @@ async function runTests() {
   tv.emit('scene-freeze:update-settings', { mode: 'two-player', winningScore: 3, roundDurationSeconds: 20 });
   tv.emit('scene-freeze:start-game');
 
-  await waitFor(() => tvState?.fsmState === 'LOADING_VIDEO', 'LOADING_VIDEO');
+  // Stage 1: ENTERING_TIMESTAMP directly — youtubeVideoId MUST NOT be sent during Stage 1!
+  await waitFor(() => tvState?.fsmState === 'ENTERING_TIMESTAMP', 'Stage 1 ENTERING_TIMESTAMP');
   assert.strictEqual(tvState!.activePlayerName, 'Alice');
-
-  // TV reports metadata_ready -> should transition to ENTERING_TIMESTAMP
-  tv.emit('scene-freeze:video-status', {
-    sessionId: tvState!.sessionId,
-    challengeId: tvState!.currentChallenge!.challengeId,
-    status: 'metadata_ready',
-    durationSeconds: 7200,
-  });
-  await waitFor(() => tvState?.fsmState === 'ENTERING_TIMESTAMP', 'ENTERING_TIMESTAMP');
+  assert.strictEqual(tvState!.currentChallenge!.youtubeVideoId, '', 'YouTube videoId must NOT be exposed during Stage 1');
+  assert.strictEqual(tvState!.timerDeadlineMs, null, 'Guess timer must NOT start during Stage 1');
 
   // Non-active player Bob tries submitting timestamp -> ignored
   bob.emit('scene-freeze:submit-timestamp', {
@@ -226,22 +220,25 @@ async function runTests() {
   await waitFor(() => aliceTsErr, 'timestamp exceeds error');
   assert.ok(aliceTsErr!.includes('exceeds'), 'Error must explain duration limit');
 
-  // Active player Alice sends valid HH:MM:SS -> SEEKING_TO_TIMESTAMP
+  // Active player Alice sends valid HH:MM:SS -> Stage 2: SEEKING_TO_TIMESTAMP
   alice.emit('scene-freeze:submit-timestamp', {
     sessionId: aliceState!.sessionId,
     challengeId: aliceState!.currentChallenge!.challengeId,
     timestampHms: '00:35:20',
   });
-  await waitFor(() => tvState?.fsmState === 'SEEKING_TO_TIMESTAMP', 'SEEKING_TO_TIMESTAMP');
+  await waitFor(() => tvState?.fsmState === 'SEEKING_TO_TIMESTAMP', 'Stage 2 SEEKING_TO_TIMESTAMP');
   assert.strictEqual(tvState!.currentChallenge!.timestampSeconds, 2120);
+  assert.ok(tvState!.currentChallenge!.youtubeVideoId.length === 11, 'YouTube videoId sent in Stage 2');
+  assert.strictEqual(tvState!.timerDeadlineMs, null, 'Guess timer must wait until Stage 3 frame reveal');
 
-  // TV finishes pause -> GUESSING
+  // Stage 3: TV finishes pause -> GUESSING & starts timer
   tv.emit('scene-freeze:video-status', {
     sessionId: tvState!.sessionId,
     challengeId: tvState!.currentChallenge!.challengeId,
     status: 'paused_ready',
   });
-  await waitFor(() => tvState?.fsmState === 'GUESSING', 'GUESSING');
+  await waitFor(() => tvState?.fsmState === 'GUESSING', 'Stage 3 GUESSING');
+  assert.ok(tvState!.timerDeadlineMs !== null, 'Guess timer starts when Stage 3 reveals frame');
 
   // Secret movie isolation verification!
   await wait(80);
@@ -270,13 +267,23 @@ async function runTests() {
   assert.strictEqual(tvState!.lastResult?.isCorrect, true);
   assert.strictEqual(tvState!.lastResult?.pointsAwarded, 1);
 
-  // Advance to Turn 2 -> Bob becomes active player with a NEW movie
+  // Advance to Turn 2 -> Bob becomes active player in Stage 1 (videoId hidden again!)
   tv.emit('scene-freeze:next-turn');
-  await waitFor(() => tvState?.roundNumber === 2, 'Turn 2');
+  await waitFor(() => tvState?.roundNumber === 2 && tvState?.fsmState === 'ENTERING_TIMESTAMP', 'Turn 2 Stage 1');
   assert.strictEqual(tvState!.activePlayerName, 'Bob');
-  assert.notStrictEqual(tvState!.currentChallenge!.movieId, firstMovieId, 'Should not repeat same movie immediately');
+  assert.strictEqual(tvState!.currentChallenge!.youtubeVideoId, '', 'Turn 2 Stage 1 must hide YouTube videoId');
 
-  // Simulate YouTube embed error 150 -> automatically skips to another movie cleanly
+  // Bob submits valid timestamp -> Stage 2
+  bob.emit('scene-freeze:submit-timestamp', {
+    sessionId: bobState!.sessionId,
+    challengeId: bobState!.currentChallenge!.challengeId,
+    timestampHms: '00:25:00',
+  });
+  await waitFor(() => tvState?.fsmState === 'SEEKING_TO_TIMESTAMP', 'Turn 2 Stage 2');
+  const turn2MovieId = tvState!.currentChallenge!.movieId;
+  assert.notStrictEqual(turn2MovieId, firstMovieId, 'Should not repeat Turn 1 movie');
+
+  // Simulate YouTube embed error 150 in Stage 2 -> stays behind black screen & picks another eligible movie!
   const erroredChallengeId = tvState!.currentChallenge!.challengeId;
   tv.emit('scene-freeze:video-status', {
     sessionId: tvState!.sessionId,
@@ -286,8 +293,9 @@ async function runTests() {
   });
   await waitFor(
     () => tvState?.currentChallenge && tvState.currentChallenge.challengeId !== erroredChallengeId,
-    'Auto-skipped broken video',
+    'Auto-skipped broken video while keeping black screen',
   );
+  assert.notStrictEqual(tvState!.fsmState, 'GUESSING', 'Failed video must NOT enter GUESSING / reveal frame');
   console.log('[PASS] Socket.IO multiplayer timestamp entry, opponent judging, secret isolation, turn rotation, & error-skip verified!');
 
   tv.disconnect();

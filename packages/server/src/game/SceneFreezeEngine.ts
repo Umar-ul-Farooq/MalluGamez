@@ -256,31 +256,9 @@ export class SceneFreezeEngine {
     this.timerDeadlineMs = null;
     this.lastResult = null;
 
-    this.fsmState = 'SELECTING_CHALLENGE';
-    this.emitEvent('challenge_selected', { challengeId: this.currentChallengeToken });
-
-    this.fsmState = 'LOADING_VIDEO';
-    this.emitEvent('video_loading', { challengeId: this.currentChallengeToken });
-    this.broadcastState();
-
-    this.metadataWaitTimer = setTimeout(() => {
-      if (this.fsmState === 'LOADING_VIDEO') {
-        if (this.videoDurationSeconds && this.videoDurationSeconds > 0) {
-          this.enterTimestampPrompt();
-        } else {
-          this.skipUnavailableChallenge('Timed out verifying YouTube video metadata.');
-        }
-      }
-    }, 6500);
-  }
-
-  private enterTimestampPrompt(): void {
-    if (this.stopped || this.fsmState !== 'LOADING_VIDEO') return;
-    if (this.metadataWaitTimer) {
-      clearTimeout(this.metadataWaitTimer);
-      this.metadataWaitTimer = null;
-    }
+    // Stage 1: Wait for active player to submit HH:MM:SS BEFORE sending videoId or loading YouTube iframe on TV
     this.fsmState = 'ENTERING_TIMESTAMP';
+    this.emitEvent('challenge_selected', { challengeId: this.currentChallengeToken });
     this.emitEvent('timestamp_requested', {
       challengeId: this.currentChallengeToken,
       activePlayerId: this.activePlayerId,
@@ -314,11 +292,29 @@ export class SceneFreezeEngine {
         const dur = Math.floor(payload.durationSeconds);
         this.videoDurationSeconds = dur;
         sceneFreezeDb.updateMovieDuration(this.currentMovie.id, dur);
-      }
-      if (this.fsmState === 'LOADING_VIDEO') {
-        this.consecutiveErrors = 0;
-        this.skipNotice = null;
-        this.enterTimestampPrompt();
+
+        // If admin-added movie had no cached duration and player's timestamp exceeded actual duration,
+        // return to Stage 1 cleanly without revealing the frame!
+        if (
+          this.fsmState === 'SEEKING_TO_TIMESTAMP'
+          && this.selectedTimestampSeconds !== null
+          && this.selectedTimestampSeconds >= dur
+        ) {
+          if (this.seekFallbackTimer) { clearTimeout(this.seekFallbackTimer); this.seekFallbackTimer = null; }
+          const maxHms = formatSecondsToHMS(dur);
+          this.selectedTimestampSeconds = null;
+          this.selectedTimestampHms = null;
+          this.fsmState = 'ENTERING_TIMESTAMP';
+          if (this.activePlayerId) {
+            this.io.to(this.activePlayerId).emit('scene-freeze:timestamp-error', {
+              challengeId: this.currentChallengeToken,
+              message: `Timestamp exceeds video duration (${maxHms}). Please enter an earlier HH:MM:SS timestamp.`,
+              maxDurationHms: maxHms,
+            });
+          }
+          this.broadcastState();
+          return;
+        }
       }
       return;
     }
@@ -369,13 +365,7 @@ export class SceneFreezeEngine {
     }
 
     const maxDuration = this.videoDurationSeconds ?? this.currentMovie?.duration_seconds ?? null;
-    if (!maxDuration || maxDuration <= 0) {
-      const msg = 'Still reading movie duration from YouTube. Try again in a moment.';
-      this.io.to(socketId).emit('scene-freeze:timestamp-error', { challengeId, message: msg });
-      return { accepted: false, message: msg };
-    }
-
-    if (parsed.seconds >= maxDuration) {
+    if (maxDuration && maxDuration > 0 && parsed.seconds >= maxDuration) {
       const maxHms = formatSecondsToHMS(maxDuration);
       const msg = `Timestamp exceeds video duration (${maxHms}). Please enter an earlier HH:MM:SS timestamp.`;
       this.io.to(socketId).emit('scene-freeze:timestamp-error', {
@@ -395,11 +385,13 @@ export class SceneFreezeEngine {
     });
     this.broadcastState();
 
+    // Do NOT reveal frame or start guessing timer if YouTube fails; wait for TV paused_ready
+    // Safety fallback only if player stays stuck in seeking after 12s
     this.seekFallbackTimer = setTimeout(() => {
       if (this.fsmState === 'SEEKING_TO_TIMESTAMP' || this.fsmState === 'PREPARING_GUESS') {
-        this.enterGuessingState();
+        this.skipUnavailableChallenge('Timed out preparing the movie scene.');
       }
-    }, 6500);
+    }, 12000);
 
     return { accepted: true };
   }
@@ -408,7 +400,7 @@ export class SceneFreezeEngine {
     this.clearAllTimers();
     this.clearSecretMovieOnAllClients();
     this.consecutiveErrors += 1;
-    this.skipNotice = `${reason} Skipping to another movie...`;
+    this.skipNotice = `${reason} Selecting another movie...`;
 
     if (this.consecutiveErrors >= 6) {
       this.skipNotice = 'Unable to load an embeddable YouTube movie right now.';
@@ -416,10 +408,36 @@ export class SceneFreezeEngine {
       return;
     }
 
-    this.broadcastState();
-    this.transitionTimer = setTimeout(() => {
-      this.beginTurn();
-    }, 900);
+    // Stay behind Stage 2 black screen while selecting another eligible movie;
+    // keep player's timestamp if valid for the new movie, otherwise return cleanly to Stage 1
+    const nextMovie = sceneFreezeDb.getRandomActiveMovie(this.usedMovieIds);
+    if (!nextMovie) {
+      this.completeGame();
+      return;
+    }
+
+    this.usedMovieIds.add(nextMovie.id);
+    this.currentMovie = nextMovie;
+    this.currentChallengeToken = `sfc_${crypto.randomBytes(5).toString('hex')}`;
+    this.videoDurationSeconds = nextMovie.duration_seconds ?? null;
+
+    if (
+      this.selectedTimestampSeconds !== null
+      && (!this.videoDurationSeconds || this.selectedTimestampSeconds < this.videoDurationSeconds)
+    ) {
+      this.fsmState = 'SEEKING_TO_TIMESTAMP';
+      this.broadcastState();
+      this.seekFallbackTimer = setTimeout(() => {
+        if (this.fsmState === 'SEEKING_TO_TIMESTAMP' || this.fsmState === 'PREPARING_GUESS') {
+          this.skipUnavailableChallenge('Timed out preparing the replacement movie scene.');
+        }
+      }, 12000);
+    } else {
+      this.selectedTimestampSeconds = null;
+      this.selectedTimestampHms = null;
+      this.fsmState = 'ENTERING_TIMESTAMP';
+      this.broadcastState();
+    }
   }
 
   private enterGuessingState(): void {
@@ -785,6 +803,14 @@ export class SceneFreezeEngine {
     const hideSecret = this.fsmState !== 'SHOWING_RESULT' && this.fsmState !== 'GAME_COMPLETED';
     const revealData = hideSecret ? this.lastResult : this.lastResult;
 
+    // Stage 1 (ENTERING_TIMESTAMP): NEVER expose youtubeVideoId to TV or phones yet!
+    const exposeVideo =
+      this.fsmState !== 'WAITING_FOR_PLAYERS'
+      && this.fsmState !== 'STARTING_GAME'
+      && this.fsmState !== 'SELECTING_CHALLENGE'
+      && this.fsmState !== 'LOADING_VIDEO'
+      && this.fsmState !== 'ENTERING_TIMESTAMP';
+
     return {
       sessionId: this.sessionId,
       roundNumber: this.roundNumber,
@@ -800,8 +826,8 @@ export class SceneFreezeEngine {
       currentChallenge: this.currentMovie && this.currentChallengeToken && this.fsmState !== 'GAME_COMPLETED'
         ? {
             challengeId: this.currentChallengeToken,
-            movieId: this.currentMovie.id,
-            youtubeVideoId: this.currentMovie.youtube_video_id,
+            movieId: exposeVideo ? this.currentMovie.id : '',
+            youtubeVideoId: exposeVideo ? this.currentMovie.youtube_video_id : '',
             timestampSeconds: this.selectedTimestampSeconds,
             timestampHms: this.selectedTimestampHms,
             videoDurationSeconds: this.videoDurationSeconds ?? this.currentMovie.duration_seconds ?? null,

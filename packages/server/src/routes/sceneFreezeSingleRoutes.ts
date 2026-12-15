@@ -53,12 +53,12 @@ function toPublicSingleState(s: SinglePlayerSession, db: SceneFreezeDatabase) {
     roundAnswered: s.roundAnswered,
     roundDeadlineMs: s.roundDeadlineMs,
     serverNowMs: Date.now(),
-    // Strictly omit movie title / aliases / releaseYear until round completes!
+    // Stage 1 (ENTERING_TIMESTAMP): NEVER expose youtubeVideoId until valid timestamp is submitted!
     challenge: movie && s.stage !== 'GAME_COMPLETED'
       ? {
           challengeId: s.currentRoundToken || movie.id,
-          movieId: movie.id,
-          youtubeVideoId: movie.youtube_video_id,
+          movieId: s.stage === 'ENTERING_TIMESTAMP' ? '' : movie.id,
+          youtubeVideoId: s.stage === 'ENTERING_TIMESTAMP' ? '' : movie.youtube_video_id,
           timestampSeconds: s.selectedTimestampSeconds,
           timestampHms: s.selectedTimestampHms,
           videoDurationSeconds: s.videoDurationSeconds ?? movie.duration_seconds ?? null,

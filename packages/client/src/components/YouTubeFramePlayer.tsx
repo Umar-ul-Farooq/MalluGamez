@@ -149,17 +149,11 @@ export default function YouTubeFramePlayer({
 
     const hardFallback = setTimeout(() => {
       if (!cancelled && !seekSettledRef.current) {
-        try {
-          player.mute();
-          player.pauseVideo();
-        } catch {
-          // ignore
-        }
-        seekSettledRef.current = true;
-        setPhaseLabel('ready');
-        statusCbRef.current?.('paused_ready');
+        // Do NOT reveal frame if seeking/pausing failed; trigger error handler so black screen remains & next movie is chosen
+        setPhaseLabel('error');
+        errorCbRef.current?.(-4);
       }
-    }, 6500);
+    }, 11000);
 
     checkTimer = setTimeout(pollSeek, 250);
 
@@ -332,30 +326,16 @@ export default function YouTubeFramePlayer({
         className={`w-full h-full ${guessMaskEnabled ? 'pointer-events-none' : ''}`}
       />
 
-      {/* Opaque anti-spoiler curtain while loading, awaiting timestamp, or seeking */}
+      {/* Stage 2: Fully opaque black curtain while loading, seeking, and pausing */}
       {(phaseLabel === 'loading' || phaseLabel === 'awaiting_timestamp' || phaseLabel === 'seeking') && (
-        <div className="absolute inset-0 z-20 bg-gray-950/98 flex flex-col items-center justify-center gap-3 text-center p-6">
-          {phaseLabel === 'awaiting_timestamp' ? (
-            <>
-              <div className="text-5xl animate-pulse">⏱️</div>
-              <p className="text-xl font-black text-amber-300">
-                {waitingTimestampLabel || 'Waiting for active player to pick a timestamp (HH:MM:SS)…'}
-              </p>
-              <p className="text-xs text-white/55">
-                Random Malayalam movie cued privately — frame stays hidden until timestamp is locked!
-              </p>
-            </>
-          ) : (
-            <>
-              <div className="w-10 h-10 rounded-full border-4 border-amber-400 border-t-transparent animate-spin" />
-              <p className="text-base font-bold text-white">
-                {phaseLabel === 'loading' ? 'Checking YouTube movie embed…' : 'Jumping to player timestamp frame…'}
-              </p>
-              <p className="text-xs text-white/50">
-                Audio muted & spoilers hidden while frame locks into position
-              </p>
-            </>
-          )}
+        <div className="absolute inset-0 z-30 bg-black flex flex-col items-center justify-center gap-3 text-center p-6">
+          <div className="w-10 h-10 rounded-full border-4 border-amber-400 border-t-transparent animate-spin" />
+          <p className="text-lg font-black text-white">
+            {phaseLabel === 'loading' ? 'Preparing the scene…' : 'Seeking & freezing timestamp frame…'}
+          </p>
+          <p className="text-xs text-white/55">
+            MalluGamez • Guess the Movie — frame stays hidden until video is paused cleanly
+          </p>
         </div>
       )}
 

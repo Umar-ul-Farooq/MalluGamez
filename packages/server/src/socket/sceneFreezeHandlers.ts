@@ -42,7 +42,7 @@ export function registerSceneFreezeHandlers(io: GameServer, socket: GameSocket, 
     }
   });
 
-  // TV Host reports embedded YouTube player state (loading, seeking, paused_ready, error)
+  // TV Host reports embedded YouTube player state (loading, metadata_ready, seeking, paused_ready, error)
   socket.on('scene-freeze:video-status', (payload) => {
     try {
       const room = rm.getRoomByPlayer(socket.id);
@@ -57,7 +57,40 @@ export function registerSceneFreezeHandlers(io: GameServer, socket: GameSocket, 
     }
   });
 
-  // Active turn player submits movie guess from mobile
+  // Active turn player submits HH:MM:SS timestamp from mobile
+  socket.on('scene-freeze:submit-timestamp', ({ timestampHms, sessionId, challengeId }) => {
+    try {
+      const room = rm.getRoomByPlayer(socket.id);
+      if (!room || room.gameType !== 'scene-freeze') return;
+
+      const engine = rm.getSceneFreezeEngine(room.code);
+      if (!engine) return;
+
+      engine.submitTimestamp(socket.id, timestampHms, sessionId, challengeId);
+    } catch (err: any) {
+      socket.emit('room:error', err.message);
+    }
+  });
+
+  // Opposing players judge active player's spoken guess (Correct / Incorrect) in multiplayer & 2-player
+  socket.on('scene-freeze:judge-answer', ({ isCorrect, sessionId, challengeId }) => {
+    try {
+      const room = rm.getRoomByPlayer(socket.id);
+      if (!room || room.gameType !== 'scene-freeze') return;
+
+      const engine = rm.getSceneFreezeEngine(room.code);
+      if (!engine) return;
+
+      const res = engine.judgeAnswer(socket.id, isCorrect, sessionId, challengeId);
+      if (!res.accepted) {
+        socket.emit('room:error', res.message);
+      }
+    } catch (err: any) {
+      socket.emit('room:error', err.message);
+    }
+  });
+
+  // Active turn player submits typed movie guess (used in Single Player mode)
   socket.on('scene-freeze:submit-answer', ({ guess, sessionId, challengeId }) => {
     try {
       const room = rm.getRoomByPlayer(socket.id);

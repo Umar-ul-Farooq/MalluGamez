@@ -2,415 +2,448 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import YouTubeFramePlayer from '../components/YouTubeFramePlayer';
 
-type DifficultyOption = 'mixed' | 'easy' | 'medium' | 'hard';
-
-interface SingleChallenge {
-  challengeId: string;
-  youtubeVideoId: string;
-  timestampSeconds: number;
-  difficulty: 'easy' | 'medium' | 'hard';
-  category: string | null;
+interface SoloState {
+  sessionId: string;
+  playerName: string;
+  totalRounds: number;
+  roundDurationSeconds: number;
+  currentRound: number;
+  score: number;
+  correctCount: number;
+  stage: 'ENTERING_TIMESTAMP' | 'GUESSING' | 'SHOWING_RESULT' | 'GAME_COMPLETED';
+  finished: boolean;
+  roundAnswered: boolean;
+  roundDeadlineMs: number | null;
+  challenge: {
+    challengeId: string;
+    movieId: string;
+    youtubeVideoId: string;
+    timestampSeconds: number | null;
+    timestampHms: string | null;
+    videoDurationSeconds: number | null;
+  } | null;
+  lastReveal: {
+    isCorrect: boolean;
+    timedOut: boolean;
+    submittedGuess: string | null;
+    title: string;
+    originalTitle: string;
+    releaseYear: number;
+    pointsAwarded: number;
+  } | null;
+  skippedNotice?: string;
 }
 
-interface RevealPayload {
-  title: string;
-  originalTitle: string;
-  releaseYear: number;
-  director?: string;
+function formatSecs(secs?: number | null): string {
+  if (!secs || secs <= 0) return '—';
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
 }
 
 export default function SceneFreezeSinglePlayerScreen() {
   const navigate = useNavigate();
 
-  const [difficulty, setDifficulty] = useState<DifficultyOption>('mixed');
+  const [playerName, setPlayerName] = useState('Solo Cinephile');
   const [totalRounds, setTotalRounds] = useState(5);
-  const [timerSeconds, setTimerSeconds] = useState(30);
-  const [activeDbCount, setActiveDbCount] = useState<number | null>(null);
+  const [roundDuration, setRoundDuration] = useState(30);
 
-  const [sessionId, setSessionId] = useState('');
-  const [inGame, setInGame] = useState(false);
-  const [completed, setCompleted] = useState(false);
-  const [currentRound, setCurrentRound] = useState(0);
-  const [score, setScore] = useState(0);
-  const [challenge, setChallenge] = useState<SingleChallenge | null>(null);
-  const [videoReady, setVideoReady] = useState(false);
-  const [remaining, setRemaining] = useState(30);
-
+  const [solo, setSolo] = useState<SoloState | null>(null);
+  const [timestampInput, setTimestampInput] = useState('00:35:00');
   const [guess, setGuess] = useState('');
-  const [submitted, setSubmitted] = useState(false);
-  const [resultInfo, setResultInfo] = useState<{
-    isCorrect: boolean;
-    reveal: RevealPayload;
-  } | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [countdown, setCountdown] = useState(0);
+  const [frameReady, setFrameReady] = useState(false);
 
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    fetch('/api/scene-freeze/stats')
-      .then((r) => r.json())
-      .then((d) => setActiveDbCount(typeof d.activeChallenges === 'number' ? d.activeChallenges : 0))
-      .catch(() => setActiveDbCount(null));
-  }, []);
+    if (timerRef.current) clearInterval(timerRef.current);
 
-  // Countdown starts ONLY after frame pauses at timestamp
-  useEffect(() => {
-    if (!inGame || completed || !videoReady || submitted || !challenge) return;
+    if (!solo || solo.finished || solo.stage !== 'GUESSING' || !solo.roundDeadlineMs || !frameReady) {
+      setCountdown(solo?.roundDurationSeconds || 30);
+      return;
+    }
 
-    const id = setInterval(() => {
-      setRemaining((prev) => {
-        if (prev <= 1) {
-          clearInterval(id);
-          void submitGuessToServer(true);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((solo.roundDeadlineMs! - Date.now()) / 1000));
+      setCountdown(rem);
+      if (rem <= 0 && !solo.roundAnswered && !busy) {
+        submitTimeout();
+      }
+    };
+    tick();
+    timerRef.current = setInterval(tick, 250);
 
-    return () => clearInterval(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inGame, completed, videoReady, submitted, challenge?.challengeId]);
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
+  }, [solo?.sessionId, solo?.currentRound, solo?.stage, solo?.roundAnswered, frameReady]);
 
-  async function startGame() {
+  async function startSoloGame(e?: React.FormEvent) {
+    e?.preventDefault();
     setErrorMsg('');
+    setBusy(true);
     try {
       const res = await fetch('/api/scene-freeze/single/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ difficulty, totalRounds, timerSeconds }),
+        body: JSON.stringify({
+          playerName,
+          totalRounds,
+          roundDurationSeconds: roundDuration,
+        }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not start game');
-
-      setSessionId(data.sessionId);
-      setCurrentRound(data.currentRound);
-      setScore(data.score);
-      setChallenge(data.challenge);
-      setRemaining(timerSeconds);
-      setVideoReady(false);
+      if (!res.ok) throw new Error(data.error || 'Could not start solo session');
+      setFrameReady(false);
       setGuess('');
-      setSubmitted(false);
-      setResultInfo(null);
-      setCompleted(false);
-      setInGame(true);
+      setSolo(data);
     } catch (err: any) {
       setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
     }
   }
 
-  async function handleEmbedError() {
-    if (!sessionId || !challenge) return;
+  async function reportMetadata(durationSeconds: number) {
+    if (!solo?.challenge) return;
     try {
-      const res = await fetch('/api/scene-freeze/single/skip-unavailable', {
+      const res = await fetch('/api/scene-freeze/single/metadata', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, challengeId: challenge.challengeId }),
+        body: JSON.stringify({
+          sessionId: solo.sessionId,
+          challengeId: solo.challenge.challengeId,
+          durationSeconds,
+        }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed skipping challenge');
-      if (data.completed) {
-        setCompleted(true);
-        setChallenge(null);
-        setErrorMsg(data.notice || 'No playable scenes remain.');
-      } else {
-        setChallenge(data.challenge);
-        setRemaining(timerSeconds);
-        setVideoReady(false);
-        setGuess('');
-        setSubmitted(false);
-        setResultInfo(null);
-      }
-    } catch (err: any) {
-      setErrorMsg(err.message);
+      if (res.ok) setSolo(data);
+    } catch {
+      // ignore non-fatal metadata update
     }
   }
 
-  async function submitGuessToServer(timedOut = false) {
-    if (submitted || !sessionId || !challenge) return;
-    if (!timedOut && !guess.trim()) return;
-
-    setSubmitted(true);
+  async function submitTimestamp(e: React.FormEvent) {
+    e.preventDefault();
+    if (!solo?.challenge || busy) return;
     setErrorMsg('');
+    setBusy(true);
+    try {
+      const res = await fetch('/api/scene-freeze/single/submit-timestamp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: solo.sessionId,
+          challengeId: solo.challenge.challengeId,
+          timestampHms: timestampInput.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Invalid timestamp');
+      setFrameReady(false);
+      setSolo(data);
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function skipUnavailable() {
+    if (!solo?.challenge) return;
+    setFrameReady(false);
+    const res = await fetch('/api/scene-freeze/single/skip-unavailable', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: solo.sessionId,
+        challengeId: solo.challenge.challengeId,
+      }),
+    });
+    const data = await res.json();
+    if (res.ok) setSolo(data);
+  }
+
+  async function submitAnswer(e: React.FormEvent) {
+    e.preventDefault();
+    if (!solo?.challenge || !guess.trim() || busy || solo.roundAnswered) return;
+    setBusy(true);
     try {
       const res = await fetch('/api/scene-freeze/single/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sessionId,
-          challengeId: challenge.challengeId,
-          guess: timedOut ? '' : guess,
-          timedOut,
+          sessionId: solo.sessionId,
+          challengeId: solo.challenge.challengeId,
+          guess: guess.trim(),
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed submitting guess');
-      setScore(data.score);
-      setResultInfo({ isCorrect: data.isCorrect, reveal: data.reveal });
+      if (!res.ok) throw new Error(data.error || 'Submission failed');
+      setSolo(data);
     } catch (err: any) {
       setErrorMsg(err.message);
-      setSubmitted(false);
+    } finally {
+      setBusy(false);
     }
   }
 
-  async function handleNextRound() {
-    if (!sessionId) return;
+  async function submitTimeout() {
+    if (!solo?.challenge || busy || solo.roundAnswered) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/scene-freeze/single/submit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: solo.sessionId,
+          challengeId: solo.challenge.challengeId,
+          timedOut: true,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) setSolo(data);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function nextRound() {
+    if (!solo) return;
+    setBusy(true);
     try {
       const res = await fetch('/api/scene-freeze/single/next', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId }),
+        body: JSON.stringify({ sessionId: solo.sessionId }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not advance');
-      if (data.completed) {
-        setCompleted(true);
-        setChallenge(null);
-      } else {
-        setCurrentRound(data.currentRound);
-        setScore(data.score);
-        setChallenge(data.challenge);
-        setRemaining(timerSeconds);
-        setVideoReady(false);
+      if (res.ok) {
+        setFrameReady(false);
         setGuess('');
-        setSubmitted(false);
-        setResultInfo(null);
+        setErrorMsg('');
+        setSolo(data);
       }
-    } catch (err: any) {
-      setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
     }
   }
 
-  // ── SETUP VIEW ────────────────────────────────────────────────────────────
-  if (!inGame) {
+  if (!solo) {
     return (
-      <div className="h-full overflow-y-auto bg-gradient-to-br from-gray-950 via-slate-900 to-gray-950 text-white p-6 flex flex-col items-center justify-center">
-        <div className="max-w-md w-full bg-white/5 border border-white/15 rounded-3xl p-6 space-y-5 shadow-2xl">
-          <div className="flex items-center justify-between">
-            <button onClick={() => navigate('/')} className="btn-secondary text-xs px-3 py-1.5">
-              ← Home
+      <div className="min-h-screen bg-[#0c0a09] text-white p-6 flex items-center justify-center">
+        <div className="w-full max-w-lg bg-white/5 border border-white/15 rounded-3xl p-8 space-y-6">
+          <div className="flex items-center gap-3">
+            <button onClick={() => navigate('/')} className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 font-bold">
+              ←
             </button>
-            <button
-              onClick={() => navigate('/admin/scene-freeze')}
-              className="text-xs font-bold text-amber-300 underline"
-            >
-              ⚙️ Manage Scenes ({activeDbCount ?? '…'})
-            </button>
-          </div>
-
-          <div className="text-center space-y-1">
-            <div className="text-5xl">🎞️🎬</div>
-            <h1 className="text-2xl font-black">Scene Freeze – Solo Mode</h1>
-            <p className="text-xs text-white/60">
-              Identify the Malayalam movie from a real paused YouTube video frame!
-            </p>
-          </div>
-
-          {activeDbCount === 0 && (
-            <div className="bg-amber-500/15 border border-amber-400/40 rounded-2xl p-3 text-xs text-amber-200 text-center">
-              No verified scenes in database yet. Open Admin above to add movies & YouTube timestamps.
-            </div>
-          )}
-
-          {errorMsg && (
-            <div className="bg-red-500/20 border border-red-400/40 rounded-xl p-3 text-xs text-red-200">
-              {errorMsg}
-            </div>
-          )}
-
-          <div className="space-y-3 text-xs">
             <div>
-              <label className="text-white/55 font-bold uppercase block mb-1.5">Difficulty</label>
-              <div className="grid grid-cols-4 gap-1.5">
-                {(['mixed', 'easy', 'medium', 'hard'] as DifficultyOption[]).map((d) => (
-                  <button
-                    key={d}
-                    onClick={() => setDifficulty(d)}
-                    className={`py-2 rounded-xl font-bold capitalize border ${
-                      difficulty === d ? 'bg-amber-500 text-black border-amber-300' : 'bg-white/5 border-white/10'
-                    }`}
-                  >
-                    {d}
-                  </button>
-                ))}
-              </div>
+              <h1 className="text-2xl font-black text-amber-300">🎬 Scene Freeze – Single Player</h1>
+              <p className="text-xs text-white/55">Pick your own HH:MM:SS timestamp & identify the Malayalam movie frame!</p>
             </div>
+          </div>
+
+          <form onSubmit={startSoloGame} className="space-y-4">
+            <label className="block text-xs font-bold uppercase tracking-wider text-white/60">
+              Player Name
+              <input
+                value={playerName}
+                onChange={(e) => setPlayerName(e.target.value)}
+                className="mt-1.5 w-full px-4 py-3 rounded-xl bg-black/50 border border-white/15 text-white text-sm"
+              />
+            </label>
 
             <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-white/55 font-bold uppercase block mb-1.5">Rounds</label>
-                <div className="grid grid-cols-3 gap-1">
-                  {[5, 10, 15].map((n) => (
-                    <button
-                      key={n}
-                      onClick={() => setTotalRounds(n)}
-                      className={`py-2 rounded-xl font-bold border ${
-                        totalRounds === n ? 'bg-emerald-500 text-black border-emerald-300' : 'bg-white/5 border-white/10'
-                      }`}
-                    >
-                      {n}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div>
-                <label className="text-white/55 font-bold uppercase block mb-1.5">Timer</label>
-                <div className="grid grid-cols-3 gap-1">
-                  {[20, 30, 45].map((s) => (
-                    <button
-                      key={s}
-                      onClick={() => setTimerSeconds(s)}
-                      className={`py-2 rounded-xl font-bold border ${
-                        timerSeconds === s ? 'bg-cyan-500 text-black border-cyan-300' : 'bg-white/5 border-white/10'
-                      }`}
-                    >
-                      {s}s
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-white/60">
+                Rounds
+                <select
+                  value={totalRounds}
+                  onChange={(e) => setTotalRounds(Number(e.target.value))}
+                  className="mt-1.5 w-full px-3 py-3 rounded-xl bg-black/60 border border-white/15 text-white text-sm"
+                >
+                  {[3, 5, 8, 10].map((n) => <option key={n} value={n}>{n} Movies</option>)}
+                </select>
+              </label>
 
-          <button
-            onClick={startGame}
-            disabled={activeDbCount === 0}
-            className="w-full py-4 rounded-2xl bg-gradient-to-r from-amber-500 to-rose-500 disabled:opacity-40 text-black font-black text-base shadow-xl"
-          >
-            🎬 Start Solo Challenge
-          </button>
+              <label className="block text-xs font-bold uppercase tracking-wider text-white/60">
+                Seconds / Frame
+                <select
+                  value={roundDuration}
+                  onChange={(e) => setRoundDuration(Number(e.target.value))}
+                  className="mt-1.5 w-full px-3 py-3 rounded-xl bg-black/60 border border-white/15 text-white text-sm"
+                >
+                  {[15, 20, 30, 45, 60].map((s) => <option key={s} value={s}>{s} Seconds</option>)}
+                </select>
+              </label>
+            </div>
+
+            {errorMsg && <p className="text-xs font-semibold text-red-400">{errorMsg}</p>}
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-gray-950 font-black transition"
+            >
+              ▶ {busy ? 'Starting…' : 'Start Solo Challenge'}
+            </button>
+          </form>
         </div>
       </div>
     );
   }
 
-  // ── FINAL SCORE VIEW ──────────────────────────────────────────────────────
-  if (completed) {
+  if (solo.finished) {
     return (
-      <div className="h-full flex flex-col items-center justify-center p-6 bg-gray-950 text-white text-center space-y-6">
-        <div className="text-7xl">🏆</div>
-        <div>
-          <p className="text-xs uppercase tracking-widest text-amber-300 font-black">Challenge Complete</p>
-          <h2 className="text-4xl font-black mt-1">
-            Final Score: {score} / {totalRounds}
-          </h2>
-          {errorMsg && <p className="text-xs text-amber-300 mt-2">{errorMsg}</p>}
-        </div>
-        <div className="flex gap-3">
-          <button
-            onClick={() => setInGame(false)}
-            className="px-6 py-3 rounded-2xl bg-amber-500 text-black font-black"
-          >
-            Play Again
-          </button>
-          <button onClick={() => navigate('/')} className="btn-secondary px-5 py-3 rounded-2xl">
-            ← Home
-          </button>
+      <div className="min-h-screen bg-[#0c0a09] text-white p-6 flex items-center justify-center">
+        <div className="w-full max-w-md bg-white/5 border border-amber-400/30 rounded-3xl p-8 text-center space-y-5">
+          <div className="text-5xl">🏆</div>
+          <h1 className="text-3xl font-black">Solo Complete!</h1>
+          <p className="text-white/70 text-sm">
+            {solo.playerName}, you identified <span className="text-amber-300 font-black">{solo.correctCount}</span> out of {solo.totalRounds} movies!
+          </p>
+          <div className="text-5xl font-black text-amber-300">{solo.score} pts</div>
+          <div className="flex gap-3 pt-2">
+            <button
+              onClick={() => setSolo(null)}
+              className="flex-1 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-gray-950 font-black"
+            >
+              🔄 Play Again
+            </button>
+            <button
+              onClick={() => navigate('/')}
+              className="px-5 py-3 rounded-xl bg-white/10 hover:bg-white/20 font-bold"
+            >
+              Home
+            </button>
+          </div>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="h-full overflow-y-auto bg-gradient-to-br from-black via-gray-950 to-slate-950 text-white p-4 sm:p-6">
-      <div className="max-w-4xl mx-auto space-y-4">
-        <div className="flex items-center justify-between">
+    <div className="min-h-screen bg-[#0c0a09] text-white p-5 md:p-8">
+      <div className="max-w-4xl mx-auto space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <button onClick={() => setInGame(false)} className="btn-secondary text-xs px-3 py-1.5">
-              ← Quit
+            <button onClick={() => navigate('/')} className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 font-bold">
+              ←
             </button>
-            <span className="text-xs font-bold bg-white/10 px-3 py-1 rounded-full">
-              Round {currentRound} / {totalRounds}
-            </span>
+            <div>
+              <h1 className="text-xl md:text-2xl font-black text-amber-300">Scene Freeze – Solo</h1>
+              <p className="text-xs text-white/55">
+                Round {solo.currentRound} / {solo.totalRounds} • Score: {solo.score}
+                {solo.challenge?.timestampHms ? ` • Frozen @ ${solo.challenge.timestampHms}` : ''}
+              </p>
+            </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            <span className="text-sm font-mono font-black text-amber-300">Score: {score}</span>
-            <span
-              className={`px-3 py-1 rounded-xl font-mono font-black text-sm border ${
-                videoReady && remaining <= 5
-                  ? 'bg-red-500/30 border-red-400 text-red-200'
-                  : 'bg-white/10 border-white/15'
-              }`}
-            >
-              {videoReady ? `⏱ ${remaining}s` : '⏳ Seeking'}
-            </span>
-          </div>
+          {solo.stage === 'GUESSING' && (
+            <div className={`px-4 py-2 rounded-2xl border font-black text-xl ${countdown <= 7 ? 'bg-red-500/20 border-red-400 text-red-300 animate-pulse' : 'bg-white/10 border-white/20'}`}>
+              ⏱️ {frameReady ? `${countdown}s` : 'Seeking…'}
+            </div>
+          )}
         </div>
 
-        {challenge && (
+        {solo.skippedNotice && (
+          <div className="px-4 py-2 rounded-xl bg-amber-500/15 border border-amber-400/30 text-xs text-amber-200">
+            {solo.skippedNotice}
+          </div>
+        )}
+
+        {solo.challenge && (
           <YouTubeFramePlayer
-            videoId={challenge.youtubeVideoId}
-            timestampSeconds={challenge.timestampSeconds}
-            challengeKey={`${sessionId}-${challenge.challengeId}-${currentRound}`}
-            guessMaskEnabled={!resultInfo}
-            onStatusChange={(s) => {
-              if (s === 'paused_ready') {
-                setVideoReady(true);
-                setTimeout(() => inputRef.current?.focus(), 80);
+            videoId={solo.challenge.youtubeVideoId}
+            timestampSeconds={solo.challenge.timestampSeconds}
+            challengeKey={`${solo.sessionId}_${solo.challenge.challengeId}`}
+            guessMaskEnabled={solo.stage !== 'SHOWING_RESULT'}
+            waitingTimestampLabel="Movie selected! Enter HH:MM:SS below to jump straight to that frame…"
+            onStatusChange={(status, meta) => {
+              if (status === 'metadata_ready' && meta?.durationSeconds) {
+                reportMetadata(meta.durationSeconds);
+              } else if (status === 'paused_ready') {
+                setFrameReady(true);
               }
             }}
-            onEmbedError={handleEmbedError}
+            onEmbedError={() => skipUnavailable()}
           />
         )}
 
-        {errorMsg && (
-          <div className="bg-red-500/20 border border-red-400/50 rounded-xl p-3 text-xs text-red-200 text-center">
-            {errorMsg}
-          </div>
+        {solo.stage === 'ENTERING_TIMESTAMP' && (
+          <form onSubmit={submitTimestamp} className="bg-white/5 border border-amber-400/35 rounded-2xl p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm font-black text-amber-300">
+                ⏱️ Step 1: Enter Scene Timestamp (HH:MM:SS)
+              </p>
+              <span className="text-xs text-white/55 font-mono">
+                Max Duration: {formatSecs(solo.challenge?.videoDurationSeconds)}
+              </span>
+            </div>
+            <div className="flex gap-3">
+              <input
+                type="text"
+                value={timestampInput}
+                onChange={(e) => { setTimestampInput(e.target.value); setErrorMsg(''); }}
+                placeholder="HH:MM:SS (e.g. 00:42:15)"
+                className="flex-1 px-4 py-3 rounded-xl bg-black/55 border border-white/20 text-white font-mono text-lg font-black focus:border-amber-400 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-6 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-gray-950 font-black transition disabled:opacity-45"
+              >
+                {busy ? 'Checking…' : 'Load Frame'}
+              </button>
+            </div>
+            {errorMsg && <p className="text-xs font-bold text-red-300">{errorMsg}</p>}
+          </form>
         )}
 
-        {resultInfo ? (
-          <div
-            className={`rounded-3xl p-6 border-2 text-center space-y-3 ${
-              resultInfo.isCorrect
-                ? 'bg-emerald-950/60 border-emerald-400'
-                : 'bg-red-950/60 border-red-400'
-            }`}
-          >
-            <p className="text-sm font-black uppercase">
-              {resultInfo.isCorrect ? '🎉 Correct! +1 Point' : '❌ Better luck next frame!'}
-            </p>
-            <h2 className="ml-text text-3xl font-black">{resultInfo.reveal.title}</h2>
-            <p className="text-xl font-bold text-amber-300">
-              {resultInfo.reveal.originalTitle} ({resultInfo.reveal.releaseYear})
-            </p>
-            <button
-              onClick={handleNextRound}
-              className="px-8 py-3 rounded-2xl bg-amber-500 hover:bg-amber-400 text-black font-black"
-            >
-              {currentRound >= totalRounds ? 'View Final Score' : 'Next Scene →'}
-            </button>
-          </div>
-        ) : (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submitGuessToServer(false);
-            }}
-            className="flex flex-col sm:flex-row gap-3"
-          >
+        {solo.stage === 'GUESSING' && (
+          <form onSubmit={submitAnswer} className="flex gap-3">
             <input
-              ref={inputRef}
               type="text"
               value={guess}
               onChange={(e) => setGuess(e.target.value)}
-              disabled={!videoReady || submitted}
-              placeholder={
-                videoReady
-                  ? 'Type Malayalam or English movie name…'
-                  : 'Waiting for scene frame to pause…'
-              }
-              className="flex-1 px-4 py-3.5 rounded-2xl bg-white/10 border-2 border-white/20 focus:border-amber-400 focus:outline-none text-white font-bold disabled:opacity-50"
+              placeholder="Enter Malayalam movie title (English or മലയാളം)…"
+              disabled={!frameReady || solo.roundAnswered || busy}
+              className="flex-1 px-4 py-3.5 rounded-2xl bg-white/10 border border-white/20 text-white text-base font-bold focus:border-amber-400 focus:outline-none"
             />
             <button
               type="submit"
-              disabled={!videoReady || submitted || !guess.trim()}
-              className="px-8 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 to-rose-500 disabled:opacity-40 text-black font-black"
+              disabled={!frameReady || !guess.trim() || solo.roundAnswered || busy}
+              className="px-6 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-gray-950 font-black disabled:opacity-45"
             >
-              Submit Answer
+              Submit →
             </button>
           </form>
+        )}
+
+        {solo.stage === 'SHOWING_RESULT' && solo.lastReveal && (
+          <div className={`rounded-3xl border p-6 flex flex-wrap items-center justify-between gap-4 ${solo.lastReveal.isCorrect ? 'bg-emerald-500/15 border-emerald-400/50' : 'bg-red-500/15 border-red-400/45'}`}>
+            <div>
+              <p className={`text-xs font-black uppercase tracking-wider ${solo.lastReveal.isCorrect ? 'text-emerald-300' : 'text-red-300'}`}>
+                {solo.lastReveal.isCorrect ? 'Correct! +1 pt' : solo.lastReveal.timedOut ? 'Time Expired!' : 'Incorrect!'}
+              </p>
+              <h2 className="text-2xl font-black text-white mt-0.5">
+                {solo.lastReveal.title} ({solo.lastReveal.releaseYear})
+              </h2>
+              {solo.lastReveal.originalTitle !== solo.lastReveal.title && (
+                <p className="text-base font-bold text-amber-300">{solo.lastReveal.originalTitle}</p>
+              )}
+            </div>
+            <button
+              onClick={nextRound}
+              disabled={busy}
+              className="px-6 py-3 rounded-2xl bg-amber-400 hover:bg-amber-300 text-gray-950 font-black"
+            >
+              {solo.currentRound >= solo.totalRounds ? 'See Final Score' : 'Next Movie →'}
+            </button>
+          </div>
         )}
       </div>
     </div>

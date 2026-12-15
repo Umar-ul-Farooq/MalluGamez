@@ -474,6 +474,7 @@ export type SceneFreezeGameState =
   | 'STARTING_GAME'
   | 'SELECTING_CHALLENGE'
   | 'LOADING_VIDEO'
+  | 'ENTERING_TIMESTAMP'
   | 'SEEKING_TO_TIMESTAMP'
   | 'PREPARING_GUESS'
   | 'GUESSING'
@@ -487,6 +488,8 @@ export type SceneFreezeEventType =
   | 'game_started'
   | 'challenge_selected'
   | 'video_loading'
+  | 'timestamp_requested'
+  | 'timestamp_accepted'
   | 'video_ready'
   | 'guessing_started'
   | 'answer_submitted'
@@ -505,10 +508,11 @@ export interface SceneFreezeSettings {
 
 export interface SceneFreezePublicChallenge {
   challengeId: string;
+  movieId: string;
   youtubeVideoId: string;
-  timestampSeconds: number;
-  difficulty: 'easy' | 'medium' | 'hard';
-  category?: string;
+  timestampSeconds: number | null;
+  timestampHms: string | null;
+  videoDurationSeconds: number | null;
 }
 
 export interface SceneFreezeRevealResult {
@@ -635,14 +639,25 @@ export interface ClientToServerEvents {
   'scene-freeze:video-status': (payload: {
     sessionId: string;
     challengeId: string;
-    status: 'loading' | 'seeking' | 'paused_ready' | 'error';
+    status: 'loading' | 'metadata_ready' | 'seeking' | 'paused_ready' | 'error';
+    durationSeconds?: number;
     errorCode?: number;
   }) => void; // TV host only
+  'scene-freeze:submit-timestamp': (payload: {
+    timestampHms: string;
+    sessionId: string;
+    challengeId: string;
+  }) => void; // active player only
+  'scene-freeze:judge-answer': (payload: {
+    isCorrect: boolean;
+    sessionId: string;
+    challengeId: string;
+  }) => void; // opponents only in two-player & multiplayer
   'scene-freeze:submit-answer': (payload: {
     guess: string;
     sessionId: string;
     challengeId: string;
-  }) => void; // active player only
+  }) => void; // active player only (single player)
   'scene-freeze:next-turn': () => void; // host or auto advance
   'scene-freeze:restart-game': () => void; // host only
 }
@@ -734,6 +749,17 @@ export interface ServerToClientEvents {
     type: SceneFreezeEventType;
     sessionId: string;
     detail?: Record<string, unknown>;
+  }) => void;
+  'scene-freeze:secret-movie': (payload: {
+    challengeId: string;
+    title: string;
+    originalTitle: string;
+    releaseYear: number;
+  } | null) => void; // Opponents ONLY in 2-player & multiplayer during GUESSING
+  'scene-freeze:timestamp-error': (payload: {
+    challengeId: string;
+    message: string;
+    maxDurationHms?: string;
   }) => void;
   'scene-freeze:answer-result': (payload: {
     challengeId: string;

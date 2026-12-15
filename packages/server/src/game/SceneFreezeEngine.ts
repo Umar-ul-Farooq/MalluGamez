@@ -1,216 +1,791 @@
+import crypto from 'node:crypto';
 import type {
-  Room,
   Player,
-  SceneFreezeSettings,
-  SceneFreezePublicState,
-  SceneFreezeGameState,
+  Room,
+  RoomPublicState,
   SceneFreezeEventType,
-  SceneFreezeMode,
-  SceneFreezeDifficultyFilter,
+  SceneFreezeGameState,
+  SceneFreezePublicState,
+  SceneFreezeRevealResult,
+  SceneFreezeSettings,
 } from '@chitram/shared';
+import type { GameServer } from '../socket';
 import {
   sceneFreezeDb,
+  parseTimestampHMS,
+  formatSecondsToHMS,
   validateSceneFreezeAnswer,
-  type SceneFreezeDatabase,
+  type SceneFreezeMovieRecord,
 } from '../db/SceneFreezeDatabase';
-import type { SceneFreezeChallengeRecord } from '../db/migrations/001_init_scene_freeze';
-import type { GameServer } from '../socket/index';
-
-const VALID_MODES: SceneFreezeMode[] = ['single', 'two-player', 'multiplayer'];
-const VALID_DIFFICULTIES: SceneFreezeDifficultyFilter[] = ['easy', 'medium', 'hard', 'mixed'];
-const DEFAULT_RESULT_DELAY_MS = 3200;
-const DEFAULT_TICK_INTERVAL_MS = 1000;
-const DEFAULT_VIDEO_LOAD_TIMEOUT_MS = 15000;
-
-export interface SceneFreezeEngineOptions {
-  db?: SceneFreezeDatabase;
-  resultDelayMs?: number;
-  tickIntervalMs?: number;
-  videoLoadTimeoutMs?: number;
-}
-
-export interface SceneFreezeAnswerOutcome {
-  challengeId: string;
-  isCorrect: boolean;
-  message: string;
-  pointsAwarded: number;
-  earlyRejected?: boolean;
-}
 
 export class SceneFreezeEngine {
-  private timerInterval: NodeJS.Timeout | null = null;
-  private autoAdvanceTimer: NodeJS.Timeout | null = null;
-  private videoLoadTimer: NodeJS.Timeout | null = null;
-  private remainingSeconds = 0;
+  private room: Room;
+  private io: GameServer;
+  private settings: SceneFreezeSettings;
 
-  private sessionId = '';
+  private sessionId: string;
   private roundNumber = 0;
   private fsmState: SceneFreezeGameState = 'WAITING_FOR_PLAYERS';
   private playerQueueIds: string[] = [];
-  private currentTurnIndex = 0;
+  private activeQueueIdx = 0;
   private activePlayerId: string | null = null;
 
-  private usedChallengeIds = new Set<string>();
-  private failedChallengeIds = new Set<string>();
-  private currentChallenge: SceneFreezeChallengeRecord | null = null;
-  private hasAnsweredCurrentChallenge = false;
+  private usedMovieIds = new Set<string>();
+  private currentMovie: SceneFreezeMovieRecord | null = null;
+  private currentChallengeToken: string | null = null;
+  private videoDurationSeconds: number | null = null;
+  private selectedTimestampSeconds: number | null = null;
+  private selectedTimestampHms: string | null = null;
+
+  private roundAnswered = false;
+  private timerDeadlineMs: number | null = null;
+  private lastResult: SceneFreezeRevealResult | null = null;
+  private winnerId: string | null = null;
+  private winnerName: string | null = null;
+  private skipNotice: string | null = null;
+
+  private metadataWaitTimer: NodeJS.Timeout | null = null;
+  private seekFallbackTimer: NodeJS.Timeout | null = null;
+  private roundTimer: NodeJS.Timeout | null = null;
+  private tickInterval: NodeJS.Timeout | null = null;
+  private nextTurnTimer: NodeJS.Timeout | null = null;
+  private transitionTimer: NodeJS.Timeout | null = null;
+
+  private consecutiveErrors = 0;
   private stopped = false;
 
-  private db: SceneFreezeDatabase;
-  private resultDelayMs: number;
-  private tickIntervalMs: number;
-  private videoLoadTimeoutMs: number;
-
-  constructor(
-    private room: Room,
-    private io: GameServer,
-    private settings: SceneFreezeSettings,
-    options?: SceneFreezeEngineOptions,
-  ) {
-    this.db = options?.db ?? sceneFreezeDb;
-    this.resultDelayMs = options?.resultDelayMs ?? DEFAULT_RESULT_DELAY_MS;
-    this.tickIntervalMs = options?.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS;
-    this.videoLoadTimeoutMs = options?.videoLoadTimeoutMs ?? DEFAULT_VIDEO_LOAD_TIMEOUT_MS;
-
-    this.settings = {
-      mode: VALID_MODES.includes(settings.mode) ? settings.mode : 'multiplayer',
-      difficulty: VALID_DIFFICULTIES.includes(settings.difficulty) ? settings.difficulty : 'mixed',
-      winningScore: Math.max(1, Math.min(30, Math.round(settings.winningScore || 5))),
-      roundDurationSeconds: Math.max(10, Math.min(120, Math.round(settings.roundDurationSeconds || 30))),
-      pointsPerCorrect: Math.max(1, Math.min(10, Math.round(settings.pointsPerCorrect || 1))),
-    };
-    this.room.sceneFreezeSettings = this.settings;
-  }
-
-  getSettings(): SceneFreezeSettings {
-    return { ...this.settings };
+  constructor(room: Room, io: GameServer, settings: SceneFreezeSettings) {
+    this.room = room;
+    this.io = io;
+    this.settings = { ...settings };
+    this.sessionId = `sf_${crypto.randomBytes(6).toString('hex')}`;
   }
 
   getSessionId(): string {
     return this.sessionId;
   }
 
-  getRemainingSeconds(): number {
-    return this.remainingSeconds;
+  stop(): void {
+    this.stopped = true;
+    this.clearAllTimers();
+    this.clearSecretMovieOnAllClients();
   }
 
-  getPublicState(): SceneFreezePublicState {
-    if (!this.room.sceneFreezeState) {
-      return {
-        sessionId: this.sessionId,
-        roundNumber: 0,
-        fsmState: 'WAITING_FOR_PLAYERS',
-        mode: this.settings.mode,
-        difficulty: this.settings.difficulty,
-        winningScore: this.settings.winningScore,
-        roundDurationSeconds: this.settings.roundDurationSeconds,
-        pointsPerCorrect: this.settings.pointsPerCorrect,
-        playerQueueIds: [],
-        activePlayerId: null,
-        activePlayerName: null,
-        currentChallenge: null,
-        hasAnsweredCurrentChallenge: false,
-        timerDeadlineMs: null,
-        lastResult: null,
-        winnerId: null,
-        winnerName: null,
-        skipNotice: null,
-      };
+  private clearAllTimers(): void {
+    if (this.metadataWaitTimer) { clearTimeout(this.metadataWaitTimer); this.metadataWaitTimer = null; }
+    if (this.seekFallbackTimer) { clearTimeout(this.seekFallbackTimer); this.seekFallbackTimer = null; }
+    if (this.roundTimer) { clearTimeout(this.roundTimer); this.roundTimer = null; }
+    if (this.tickInterval) { clearInterval(this.tickInterval); this.tickInterval = null; }
+    if (this.nextTurnTimer) { clearTimeout(this.nextTurnTimer); this.nextTurnTimer = null; }
+    if (this.transitionTimer) { clearTimeout(this.transitionTimer); this.transitionTimer = null; }
+  }
+
+  private isOnline(p: Player): boolean {
+    return p.isOnline !== false;
+  }
+
+  private getNonHostPlayers(): Player[] {
+    return this.room.players.filter((p) => !p.isHost && this.isOnline(p));
+  }
+
+  private isOpponentJudgedRound(): boolean {
+    if (this.settings.mode === 'single') return false;
+    return this.room.players.some(
+      (p) => !p.isHost && this.isOnline(p) && p.id !== this.activePlayerId,
+    );
+  }
+
+  private emitRoomUpdated(): void {
+    const pubState = this.getPublicState();
+    this.room.sceneFreezeState = pubState;
+    const payload: RoomPublicState = {
+      code: this.room.code,
+      gameType: this.room.gameType,
+      phase: this.room.phase,
+      players: this.room.players,
+      settings: this.room.settings,
+      sceneFreezeSettings: this.settings,
+      sceneFreezeState: pubState,
+      currentRound: this.room.currentRound,
+      currentDrawerId: this.room.currentDrawerId,
+      sessionId: this.room.sessionId,
+      hostToken: this.room.hostToken,
+    };
+    this.io.to(this.room.code).emit('room:updated', payload);
+  }
+
+  private emitEvent(type: SceneFreezeEventType, detail?: Record<string, unknown>): void {
+    if (this.stopped) return;
+    this.io.to(this.room.code).emit('scene-freeze:event', {
+      type,
+      sessionId: this.sessionId,
+      detail,
+    });
+  }
+
+  private clearSecretMovieOnAllClients(): void {
+    this.io.to(this.room.code).emit('scene-freeze:secret-movie', null);
+  }
+
+  private emitSecretMovieToOpponents(): void {
+    if (!this.currentMovie || !this.currentChallengeToken || !this.isOpponentJudgedRound()) {
+      this.clearSecretMovieOnAllClients();
+      return;
     }
 
-    return {
-      ...this.room.sceneFreezeState,
-      playerQueueIds: [...this.room.sceneFreezeState.playerQueueIds],
+    const secretPayload = {
+      challengeId: this.currentChallengeToken,
+      title: this.currentMovie.title,
+      originalTitle: this.currentMovie.original_title,
+      releaseYear: this.currentMovie.release_year,
     };
+
+    for (const player of this.room.players) {
+      if (!this.isOnline(player)) continue;
+      if (player.isHost || player.id === this.activePlayerId) {
+        this.io.to(player.id).emit('scene-freeze:secret-movie', null);
+      } else {
+        this.io.to(player.id).emit('scene-freeze:secret-movie', secretPayload);
+      }
+    }
   }
 
-  updateSettings(patch: Partial<SceneFreezeSettings>) {
-    if (this.room.phase !== 'lobby') return;
+  updateSettings(partial: Partial<SceneFreezeSettings>): void {
+    if (this.fsmState !== 'WAITING_FOR_PLAYERS') return;
 
-    this.settings = {
-      mode: patch.mode !== undefined && VALID_MODES.includes(patch.mode) ? patch.mode : this.settings.mode,
-      difficulty:
-        patch.difficulty !== undefined && VALID_DIFFICULTIES.includes(patch.difficulty)
-          ? patch.difficulty
-          : this.settings.difficulty,
-      winningScore:
-        patch.winningScore !== undefined
-          ? Math.max(1, Math.min(30, Math.round(patch.winningScore)))
-          : this.settings.winningScore,
-      roundDurationSeconds:
-        patch.roundDurationSeconds !== undefined
-          ? Math.max(10, Math.min(120, Math.round(patch.roundDurationSeconds)))
-          : this.settings.roundDurationSeconds,
-      pointsPerCorrect:
-        patch.pointsPerCorrect !== undefined
-          ? Math.max(1, Math.min(10, Math.round(patch.pointsPerCorrect)))
-          : this.settings.pointsPerCorrect,
-    };
-    this.room.sceneFreezeSettings = this.settings;
+    if (partial.mode && ['single', 'two-player', 'multiplayer'].includes(partial.mode)) {
+      this.settings.mode = partial.mode;
+    }
+    if (partial.difficulty && ['easy', 'medium', 'hard', 'mixed'].includes(partial.difficulty)) {
+      this.settings.difficulty = partial.difficulty;
+    }
+    if (partial.winningScore !== undefined) {
+      const ws = Number(partial.winningScore);
+      if (Number.isFinite(ws)) this.settings.winningScore = Math.min(20, Math.max(1, Math.round(ws)));
+    }
+    if (partial.roundDurationSeconds !== undefined) {
+      const rd = Number(partial.roundDurationSeconds);
+      if (Number.isFinite(rd)) this.settings.roundDurationSeconds = Math.min(90, Math.max(15, Math.round(rd)));
+    }
+    if (partial.pointsPerCorrect !== undefined) {
+      const ppc = Number(partial.pointsPerCorrect);
+      if (Number.isFinite(ppc)) this.settings.pointsPerCorrect = Math.min(10, Math.max(1, Math.round(ppc)));
+    }
+
+    this.room.sceneFreezeSettings = { ...this.settings };
   }
 
-  // ─── Game Lifecycle ─────────────────────────────────────────────────────────
+  startGame(): void {
+    const joined = this.getNonHostPlayers();
 
-  startGame() {
-    this.stopTimers();
-    this.stopped = false;
-    this.usedChallengeIds.clear();
-    this.failedChallengeIds.clear();
-
-    const participants = this.room.players.filter((p) => !p.isHost);
     if (this.settings.mode === 'single') {
-      if (participants.length < 1) {
-        throw new Error('At least 1 player must join to start Single Player mode.');
+      if (joined.length === 0) {
+        const tvHost = this.room.players.find((p) => p.isHost);
+        if (!tvHost) throw new Error('No players available in room.');
+        this.playerQueueIds = [tvHost.id];
+      } else {
+        this.playerQueueIds = [joined[0].id];
       }
     } else if (this.settings.mode === 'two-player') {
-      if (participants.length !== 2) {
-        throw new Error('Two-Player mode requires exactly 2 joined players.');
+      if (joined.length < 2) {
+        throw new Error('Two-Player mode needs 2 players to join via QR code or room code.');
       }
+      this.playerQueueIds = joined.slice(0, 2).map((p) => p.id);
     } else {
-      if (participants.length < 3 || participants.length > 8) {
-        throw new Error('Multiplayer mode requires 3–8 joined players.');
+      if (joined.length < 2) {
+        throw new Error('Multiplayer mode needs at least 2 players to join (supports up to 8 players).');
       }
-    }
-
-    const eligible = this.db.listChallenges({ difficulty: this.settings.difficulty, activeOnly: true });
-    if (eligible.length === 0) {
-      throw new Error(
-        'No active verified YouTube movie scenes in database. Open Admin to add challenges first.'
-      );
+      this.playerQueueIds = joined.slice(0, 8).map((p) => p.id);
     }
 
     for (const p of this.room.players) {
       p.score = 0;
     }
 
-    this.sessionId = `sf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    this.room.sessionId = this.sessionId;
     this.room.phase = 'playing';
-    this.roundNumber = 0;
-    this.playerQueueIds =
-      this.settings.mode === 'single' ? [participants[0].id] : participants.map((p) => p.id);
-    this.currentTurnIndex = 0;
-    this.activePlayerId = this.playerQueueIds[0] ?? null;
-
+    this.room.currentRound = 1;
+    this.roundNumber = 1;
+    this.activeQueueIdx = 0;
+    this.activePlayerId = this.playerQueueIds[0] || null;
+    this.usedMovieIds.clear();
+    this.consecutiveErrors = 0;
+    this.winnerId = null;
+    this.winnerName = null;
+    this.lastResult = null;
+    this.skipNotice = null;
     this.fsmState = 'STARTING_GAME';
-    this.initPublicState();
-    this.emitLifecycleEvent('game_started', {
-      mode: this.settings.mode,
-      playerCount: this.playerQueueIds.length,
+
+    this.emitEvent('game_started', { mode: this.settings.mode, playerCount: this.playerQueueIds.length });
+    this.emitRoomUpdated();
+    this.broadcastState();
+
+    this.transitionTimer = setTimeout(() => {
+      this.beginTurn();
+    }, 350);
+  }
+
+  private beginTurn(): void {
+    if (this.stopped || this.fsmState === 'GAME_COMPLETED') return;
+    this.clearAllTimers();
+    this.clearSecretMovieOnAllClients();
+
+    const activePlayer = this.room.players.find((p) => p.id === this.activePlayerId);
+    if (!activePlayer) {
+      const next = this.findNextConnectedPlayerId();
+      if (!next) {
+        this.completeGame();
+        return;
+      }
+      this.activePlayerId = next;
+    }
+
+    const chosenMovie = sceneFreezeDb.getRandomActiveMovie(this.usedMovieIds);
+    if (!chosenMovie) {
+      this.skipNotice = 'No active Malayalam movies in the library.';
+      this.completeGame();
+      return;
+    }
+
+    this.usedMovieIds.add(chosenMovie.id);
+    this.currentMovie = chosenMovie;
+    this.currentChallengeToken = `sfc_${crypto.randomBytes(5).toString('hex')}`;
+    this.videoDurationSeconds = chosenMovie.duration_seconds ?? null;
+    this.selectedTimestampSeconds = null;
+    this.selectedTimestampHms = null;
+    this.roundAnswered = false;
+    this.timerDeadlineMs = null;
+    this.lastResult = null;
+
+    this.fsmState = 'SELECTING_CHALLENGE';
+    this.emitEvent('challenge_selected', { challengeId: this.currentChallengeToken });
+
+    this.fsmState = 'LOADING_VIDEO';
+    this.emitEvent('video_loading', { challengeId: this.currentChallengeToken });
+    this.broadcastState();
+
+    this.metadataWaitTimer = setTimeout(() => {
+      if (this.fsmState === 'LOADING_VIDEO') {
+        if (this.videoDurationSeconds && this.videoDurationSeconds > 0) {
+          this.enterTimestampPrompt();
+        } else {
+          this.skipUnavailableChallenge('Timed out verifying YouTube video metadata.');
+        }
+      }
+    }, 6500);
+  }
+
+  private enterTimestampPrompt(): void {
+    if (this.stopped || this.fsmState !== 'LOADING_VIDEO') return;
+    if (this.metadataWaitTimer) {
+      clearTimeout(this.metadataWaitTimer);
+      this.metadataWaitTimer = null;
+    }
+    this.fsmState = 'ENTERING_TIMESTAMP';
+    this.emitEvent('timestamp_requested', {
+      challengeId: this.currentChallengeToken,
+      activePlayerId: this.activePlayerId,
     });
-    this.broadcastRoom();
-    this.io.to(this.room.code).emit('game:started', this.getPublicRoom());
-
-    this.selectChallengeForTurn();
+    this.broadcastState();
   }
 
-  restartGame() {
-    this.stopTimers();
-    this.startGame();
+  handleVideoStatus(
+    socketId: string,
+    payload: {
+      sessionId: string;
+      challengeId: string;
+      status: 'loading' | 'metadata_ready' | 'seeking' | 'paused_ready' | 'error';
+      durationSeconds?: number;
+      errorCode?: number;
+    },
+  ): void {
+    if (this.stopped) return;
+    const sender = this.room.players.find((p) => p.id === socketId);
+    if (!sender?.isHost) return;
+    if (payload.sessionId !== this.sessionId) return;
+    if (!this.currentChallengeToken || payload.challengeId !== this.currentChallengeToken) return;
+
+    if (payload.status === 'error') {
+      this.skipUnavailableChallenge(`YouTube playback restricted (code ${payload.errorCode ?? 'unknown'}).`);
+      return;
+    }
+
+    if (payload.status === 'metadata_ready') {
+      if (payload.durationSeconds && payload.durationSeconds > 0 && this.currentMovie) {
+        const dur = Math.floor(payload.durationSeconds);
+        this.videoDurationSeconds = dur;
+        sceneFreezeDb.updateMovieDuration(this.currentMovie.id, dur);
+      }
+      if (this.fsmState === 'LOADING_VIDEO') {
+        this.consecutiveErrors = 0;
+        this.skipNotice = null;
+        this.enterTimestampPrompt();
+      }
+      return;
+    }
+
+    if (payload.status === 'seeking' && this.fsmState === 'SEEKING_TO_TIMESTAMP') {
+      return;
+    }
+
+    if (payload.status === 'paused_ready') {
+      if (this.seekFallbackTimer) {
+        clearTimeout(this.seekFallbackTimer);
+        this.seekFallbackTimer = null;
+      }
+      if (this.fsmState === 'SEEKING_TO_TIMESTAMP' || this.fsmState === 'PREPARING_GUESS') {
+        this.consecutiveErrors = 0;
+        this.skipNotice = null;
+        this.enterGuessingState();
+      }
+    }
   }
 
-  private initPublicState() {
-    this.room.sceneFreezeState = {
+  submitTimestamp(
+    socketId: string,
+    timestampHms: string,
+    sessionId: string,
+    challengeId: string,
+  ): { accepted: boolean; message?: string } {
+    if (this.stopped) return { accepted: false, message: 'Game session stopped.' };
+    if (sessionId !== this.sessionId || challengeId !== this.currentChallengeToken) {
+      return { accepted: false, message: 'Stale round token.' };
+    }
+    if (this.fsmState !== 'ENTERING_TIMESTAMP') {
+      return { accepted: false, message: 'Not waiting for a timestamp right now.' };
+    }
+    if (socketId !== this.activePlayerId) {
+      return { accepted: false, message: 'Only the active turn player can enter the timestamp.' };
+    }
+
+    const parsed = parseTimestampHMS(timestampHms);
+    if (parsed.seconds === null) {
+      const msg = parsed.error || 'Please enter a valid HH:MM:SS timestamp (e.g. 00:42:15).';
+      this.io.to(socketId).emit('scene-freeze:timestamp-error', {
+        challengeId,
+        message: msg,
+        maxDurationHms: this.videoDurationSeconds ? formatSecondsToHMS(this.videoDurationSeconds) : undefined,
+      });
+      return { accepted: false, message: msg };
+    }
+
+    const maxDuration = this.videoDurationSeconds ?? this.currentMovie?.duration_seconds ?? null;
+    if (!maxDuration || maxDuration <= 0) {
+      const msg = 'Still reading movie duration from YouTube. Try again in a moment.';
+      this.io.to(socketId).emit('scene-freeze:timestamp-error', { challengeId, message: msg });
+      return { accepted: false, message: msg };
+    }
+
+    if (parsed.seconds >= maxDuration) {
+      const maxHms = formatSecondsToHMS(maxDuration);
+      const msg = `Timestamp exceeds video duration (${maxHms}). Please enter an earlier HH:MM:SS timestamp.`;
+      this.io.to(socketId).emit('scene-freeze:timestamp-error', {
+        challengeId,
+        message: msg,
+        maxDurationHms: maxHms,
+      });
+      return { accepted: false, message: msg };
+    }
+
+    this.selectedTimestampSeconds = parsed.seconds;
+    this.selectedTimestampHms = formatSecondsToHMS(parsed.seconds);
+    this.fsmState = 'SEEKING_TO_TIMESTAMP';
+    this.emitEvent('timestamp_accepted', {
+      challengeId,
+      timestampHms: this.selectedTimestampHms,
+    });
+    this.broadcastState();
+
+    this.seekFallbackTimer = setTimeout(() => {
+      if (this.fsmState === 'SEEKING_TO_TIMESTAMP' || this.fsmState === 'PREPARING_GUESS') {
+        this.enterGuessingState();
+      }
+    }, 6500);
+
+    return { accepted: true };
+  }
+
+  private skipUnavailableChallenge(reason: string): void {
+    this.clearAllTimers();
+    this.clearSecretMovieOnAllClients();
+    this.consecutiveErrors += 1;
+    this.skipNotice = `${reason} Skipping to another movie...`;
+
+    if (this.consecutiveErrors >= 6) {
+      this.skipNotice = 'Unable to load an embeddable YouTube movie right now.';
+      this.completeGame();
+      return;
+    }
+
+    this.broadcastState();
+    this.transitionTimer = setTimeout(() => {
+      this.beginTurn();
+    }, 900);
+  }
+
+  private enterGuessingState(): void {
+    if (this.stopped) return;
+    if (this.seekFallbackTimer) { clearTimeout(this.seekFallbackTimer); this.seekFallbackTimer = null; }
+
+    this.fsmState = 'PREPARING_GUESS';
+    this.emitEvent('video_ready', { challengeId: this.currentChallengeToken });
+
+    this.fsmState = 'GUESSING';
+    const durationMs = this.settings.roundDurationSeconds * 1000;
+    this.timerDeadlineMs = Date.now() + durationMs;
+
+    this.emitEvent('guessing_started', {
+      challengeId: this.currentChallengeToken,
+      activePlayerId: this.activePlayerId,
+      deadlineMs: this.timerDeadlineMs,
+    });
+
+    this.emitSecretMovieToOpponents();
+    this.broadcastState();
+
+    this.roundTimer = setTimeout(() => {
+      this.handleTimeout();
+    }, durationMs);
+
+    this.tickInterval = setInterval(() => {
+      if (!this.timerDeadlineMs || this.fsmState !== 'GUESSING') return;
+      const remaining = Math.max(0, Math.ceil((this.timerDeadlineMs - Date.now()) / 1000));
+      this.io.to(this.room.code).emit('timer:tick', { remaining });
+    }, 1000);
+  }
+
+  judgeAnswer(
+    socketId: string,
+    isCorrect: boolean,
+    sessionId: string,
+    challengeId: string,
+  ): { accepted: boolean; message: string } {
+    if (this.stopped) return { accepted: false, message: 'Game session stopped.' };
+    if (sessionId !== this.sessionId || challengeId !== this.currentChallengeToken) {
+      return { accepted: false, message: 'Stale round event ignored.' };
+    }
+    if (this.fsmState !== 'GUESSING' || this.roundAnswered) {
+      return { accepted: false, message: 'This turn is no longer open for judging.' };
+    }
+    if (!this.isOpponentJudgedRound()) {
+      return { accepted: false, message: 'Single-player mode validates typed answers automatically.' };
+    }
+
+    const sender = this.room.players.find((p) => p.id === socketId);
+    if (!sender || sender.isHost || socketId === this.activePlayerId) {
+      return { accepted: false, message: 'Only opposing players can judge the active player’s spoken answer.' };
+    }
+
+    if (!this.currentMovie || !this.activePlayerId) {
+      return { accepted: false, message: 'Active round state unavailable.' };
+    }
+
+    const activePlayer = this.room.players.find((p) => p.id === this.activePlayerId);
+    const judgeLabel = isCorrect
+      ? `Confirmed correct by ${sender.name}`
+      : `Marked incorrect by ${sender.name}`;
+
+    this.resolveRound(Boolean(isCorrect), false, judgeLabel, activePlayer);
+    return { accepted: true, message: judgeLabel };
+  }
+
+  submitAnswer(
+    socketId: string,
+    guess: string,
+    sessionId: string,
+    challengeId: string,
+  ): {
+    earlyRejected?: boolean;
+    challengeId: string;
+    isCorrect: boolean;
+    message: string;
+    pointsAwarded: number;
+  } {
+    if (this.stopped || sessionId !== this.sessionId || challengeId !== (this.currentChallengeToken || '')) {
+      return {
+        earlyRejected: true,
+        challengeId,
+        isCorrect: false,
+        message: 'Stale or invalid game session.',
+        pointsAwarded: 0,
+      };
+    }
+
+    if (this.isOpponentJudgedRound()) {
+      return {
+        earlyRejected: true,
+        challengeId,
+        isCorrect: false,
+        message: 'Tell your answer aloud! Opponents confirm Correct or Incorrect on their phones.',
+        pointsAwarded: 0,
+      };
+    }
+
+    if (this.fsmState !== 'GUESSING' || this.roundAnswered) {
+      return {
+        earlyRejected: true,
+        challengeId,
+        isCorrect: false,
+        message: 'This question has already closed.',
+        pointsAwarded: 0,
+      };
+    }
+
+    if (socketId !== this.activePlayerId) {
+      return {
+        earlyRejected: true,
+        challengeId,
+        isCorrect: false,
+        message: 'Wait for your turn!',
+        pointsAwarded: 0,
+      };
+    }
+
+    const cleanGuess = (guess || '').trim();
+    if (!cleanGuess) {
+      return {
+        earlyRejected: true,
+        challengeId,
+        isCorrect: false,
+        message: 'Please type a movie title first.',
+        pointsAwarded: 0,
+      };
+    }
+
+    if (!this.currentMovie) {
+      return {
+        earlyRejected: true,
+        challengeId,
+        isCorrect: false,
+        message: 'Movie record missing.',
+        pointsAwarded: 0,
+      };
+    }
+
+    const isCorrect = validateSceneFreezeAnswer(cleanGuess, this.currentMovie);
+    const activePlayer = this.room.players.find((p) => p.id === this.activePlayerId);
+    this.resolveRound(isCorrect, false, cleanGuess, activePlayer);
+
+    return {
+      earlyRejected: false,
+      challengeId,
+      isCorrect,
+      message: isCorrect ? 'Correct!' : 'Incorrect!',
+      pointsAwarded: isCorrect ? this.settings.pointsPerCorrect : 0,
+    };
+  }
+
+  private resolveRound(
+    isCorrect: boolean,
+    timedOut: boolean,
+    submittedGuess: string | null,
+    activePlayer?: Player,
+  ): void {
+    if (!this.currentMovie || !this.activePlayerId) return;
+    this.roundAnswered = true;
+    this.clearAllTimers();
+    this.clearSecretMovieOnAllClients();
+
+    this.fsmState = 'VALIDATING_ANSWER';
+    this.emitEvent('answer_submitted', { challengeId: this.currentChallengeToken, playerId: this.activePlayerId });
+
+    const pointsAwarded = isCorrect ? this.settings.pointsPerCorrect : 0;
+    if (isCorrect && activePlayer) {
+      activePlayer.score += pointsAwarded;
+    }
+
+    const playerName = activePlayer?.name || 'Player';
+    this.lastResult = {
+      isCorrect,
+      timedOut,
+      submittedGuess,
+      playerId: this.activePlayerId,
+      playerName,
+      pointsAwarded,
+      title: this.currentMovie.title,
+      originalTitle: this.currentMovie.original_title,
+      releaseYear: this.currentMovie.release_year,
+      director: this.currentMovie.director,
+    };
+
+    this.fsmState = 'SHOWING_RESULT';
+    this.emitEvent('answer_result', { isCorrect, pointsAwarded, playerId: this.activePlayerId });
+    if (pointsAwarded > 0) {
+      this.emitEvent('score_updated', { playerId: this.activePlayerId, newScore: activePlayer?.score ?? 0 });
+    }
+
+    if (this.currentChallengeToken) {
+      this.io.to(this.room.code).emit('scene-freeze:answer-result', {
+        challengeId: this.currentChallengeToken,
+        isCorrect,
+        message: isCorrect
+          ? `${playerName} scored +${pointsAwarded}!`
+          : timedOut
+            ? `Time's up! Movie was ${this.currentMovie.title}.`
+            : `Incorrect! Movie was ${this.currentMovie.title}.`,
+        pointsAwarded,
+      });
+    }
+
+    this.emitRoomUpdated();
+    this.broadcastState();
+
+    this.nextTurnTimer = setTimeout(() => {
+      this.advanceToNextTurn();
+    }, 4200);
+  }
+
+  private handleTimeout(): void {
+    if (this.fsmState !== 'GUESSING' || this.roundAnswered || !this.currentMovie) return;
+    const activePlayer = this.room.players.find((p) => p.id === this.activePlayerId);
+    this.resolveRound(false, true, null, activePlayer);
+  }
+
+  advanceToNextTurn(): void {
+    if (this.stopped || this.fsmState === 'GAME_COMPLETED') return;
+    if (this.nextTurnTimer) {
+      clearTimeout(this.nextTurnTimer);
+      this.nextTurnTimer = null;
+    }
+
+    const topScorer = this.room.players
+      .filter((p) => this.playerQueueIds.includes(p.id))
+      .find((p) => p.score >= this.settings.winningScore);
+
+    if (topScorer) {
+      this.completeGame();
+      return;
+    }
+
+    if (this.settings.mode === 'single' && this.roundNumber >= Math.max(5, this.settings.winningScore)) {
+      this.completeGame();
+      return;
+    }
+
+    this.fsmState = 'NEXT_PLAYER';
+    this.roundNumber += 1;
+    this.room.currentRound = this.roundNumber;
+
+    const nextId = this.findNextConnectedPlayerId();
+    if (!nextId) {
+      this.completeGame();
+      return;
+    }
+
+    this.activePlayerId = nextId;
+    this.emitEvent('player_turn_changed', {
+      activePlayerId: this.activePlayerId,
+      roundNumber: this.roundNumber,
+    });
+    this.beginTurn();
+  }
+
+  private findNextConnectedPlayerId(): string | null {
+    if (this.playerQueueIds.length === 0) return null;
+    for (let step = 1; step <= this.playerQueueIds.length; step++) {
+      const idx = (this.activeQueueIdx + step) % this.playerQueueIds.length;
+      const pid = this.playerQueueIds[idx];
+      const player = this.room.players.find((p) => p.id === pid && this.isOnline(p));
+      if (player) {
+        this.activeQueueIdx = idx;
+        return pid;
+      }
+    }
+    return null;
+  }
+
+  private completeGame(): void {
+    this.clearAllTimers();
+    this.clearSecretMovieOnAllClients();
+    this.fsmState = 'GAME_COMPLETED';
+    this.room.phase = 'game-end';
+
+    const participants = this.room.players
+      .filter((p) => this.playerQueueIds.includes(p.id))
+      .sort((a, b) => b.score - a.score);
+
+    const top = participants[0];
+    this.winnerId = top?.id ?? null;
+    this.winnerName = top?.name ?? null;
+
+    this.emitEvent('game_completed', {
+      winnerId: this.winnerId,
+      winnerName: this.winnerName,
+      scores: participants.map((p) => ({ id: p.id, name: p.name, score: p.score })),
+    });
+
+    this.emitRoomUpdated();
+    this.broadcastState();
+  }
+
+  restartGame(): void {
+    this.clearAllTimers();
+    this.clearSecretMovieOnAllClients();
+    this.sessionId = `sf_${crypto.randomBytes(6).toString('hex')}`;
+    this.roundNumber = 0;
+    this.fsmState = 'WAITING_FOR_PLAYERS';
+    this.currentMovie = null;
+    this.currentChallengeToken = null;
+    this.videoDurationSeconds = null;
+    this.selectedTimestampSeconds = null;
+    this.selectedTimestampHms = null;
+    this.lastResult = null;
+    this.winnerId = null;
+    this.winnerName = null;
+    this.skipNotice = null;
+    this.room.phase = 'lobby';
+    this.room.currentRound = 1;
+    for (const p of this.room.players) {
+      p.score = 0;
+    }
+
+    this.emitRoomUpdated();
+    this.broadcastState();
+  }
+
+  handlePlayerReconnect(oldSocketId: string, newSocketId: string, player: Player): void {
+    const idx = this.playerQueueIds.indexOf(oldSocketId);
+    if (idx !== -1) {
+      this.playerQueueIds[idx] = newSocketId;
+    }
+    if (this.activePlayerId === oldSocketId) {
+      this.activePlayerId = newSocketId;
+    }
+    if (this.lastResult && this.lastResult.playerId === oldSocketId) {
+      this.lastResult.playerId = newSocketId;
+    }
+    if (this.winnerId === oldSocketId) {
+      this.winnerId = newSocketId;
+    }
+
+    this.io.to(newSocketId).emit('scene-freeze:state', this.getPublicState());
+
+    if (
+      this.fsmState === 'GUESSING'
+      && this.isOpponentJudgedRound()
+      && !player.isHost
+      && newSocketId !== this.activePlayerId
+      && this.currentMovie
+      && this.currentChallengeToken
+    ) {
+      this.io.to(newSocketId).emit('scene-freeze:secret-movie', {
+        challengeId: this.currentChallengeToken,
+        title: this.currentMovie.title,
+        originalTitle: this.currentMovie.original_title,
+        releaseYear: this.currentMovie.release_year,
+      });
+    } else {
+      this.io.to(newSocketId).emit('scene-freeze:secret-movie', null);
+    }
+
+    this.broadcastState();
+  }
+
+  getPublicState(): SceneFreezePublicState {
+    const activePlayer = this.room.players.find((p) => p.id === this.activePlayerId);
+    const hideSecret = this.fsmState !== 'SHOWING_RESULT' && this.fsmState !== 'GAME_COMPLETED';
+    const revealData = hideSecret ? this.lastResult : this.lastResult;
+
+    return {
       sessionId: this.sessionId,
       roundNumber: this.roundNumber,
       fsmState: this.fsmState,
@@ -221,577 +796,30 @@ export class SceneFreezeEngine {
       pointsPerCorrect: this.settings.pointsPerCorrect,
       playerQueueIds: [...this.playerQueueIds],
       activePlayerId: this.activePlayerId,
-      activePlayerName: this.getPlayerName(this.activePlayerId),
-      currentChallenge: null,
-      hasAnsweredCurrentChallenge: false,
-      timerDeadlineMs: null,
-      lastResult: null,
-      winnerId: null,
-      winnerName: null,
-      skipNotice: null,
+      activePlayerName: activePlayer?.name ?? null,
+      currentChallenge: this.currentMovie && this.currentChallengeToken && this.fsmState !== 'GAME_COMPLETED'
+        ? {
+            challengeId: this.currentChallengeToken,
+            movieId: this.currentMovie.id,
+            youtubeVideoId: this.currentMovie.youtube_video_id,
+            timestampSeconds: this.selectedTimestampSeconds,
+            timestampHms: this.selectedTimestampHms,
+            videoDurationSeconds: this.videoDurationSeconds ?? this.currentMovie.duration_seconds ?? null,
+          }
+        : null,
+      hasAnsweredCurrentChallenge: this.roundAnswered,
+      timerDeadlineMs: this.timerDeadlineMs,
+      lastResult: revealData,
+      winnerId: this.winnerId,
+      winnerName: this.winnerName,
+      skipNotice: this.skipNotice,
     };
   }
 
-  private selectChallengeForTurn(skipNotice: string | null = null) {
-    if (this.stopped || this.room.phase !== 'playing') return;
-
-    this.stopTimers();
-    this.hasAnsweredCurrentChallenge = false;
-    this.fsmState = 'SELECTING_CHALLENGE';
-
-    const state = this.room.sceneFreezeState!;
-    state.fsmState = 'SELECTING_CHALLENGE';
-    state.hasAnsweredCurrentChallenge = false;
-    state.timerDeadlineMs = null;
-    state.lastResult = null;
-    state.skipNotice = skipNotice;
-
-    // Pick eligible challenge not in failedChallengeIds and not yet used unless exhausted
-    const allEligible = this.db
-      .listChallenges({ difficulty: this.settings.difficulty, activeOnly: true })
-      .filter((c) => !this.failedChallengeIds.has(c.id));
-
-    if (allEligible.length === 0) {
-      // No playable YouTube videos remain -> complete game safely without revealing answers
-      state.skipNotice = 'No playable YouTube movie challenges remain (unavailable or embedding disabled).';
-      this.completeGame();
-      return;
-    }
-
-    let pool = allEligible.filter((c) => !this.usedChallengeIds.has(c.id));
-    if (pool.length === 0) {
-      this.usedChallengeIds.clear();
-      pool = allEligible;
-    }
-
-    const chosen = pool[Math.floor(Math.random() * pool.length)];
-    this.usedChallengeIds.add(chosen.id);
-    this.currentChallenge = chosen;
-
-    if (!skipNotice) {
-      this.roundNumber += 1;
-    } else if (this.roundNumber === 0) {
-      this.roundNumber = 1;
-    }
-
-    this.fsmState = 'LOADING_VIDEO';
-    state.roundNumber = this.roundNumber;
-    state.fsmState = 'LOADING_VIDEO';
-    state.activePlayerId = this.activePlayerId;
-    state.activePlayerName = this.getPlayerName(this.activePlayerId);
-    state.currentChallenge = {
-      challengeId: chosen.id,
-      youtubeVideoId: chosen.youtube_video_id,
-      timestampSeconds: chosen.timestamp_seconds,
-      difficulty: chosen.difficulty,
-      category: chosen.category,
-    };
-
-    this.broadcastState();
-    this.emitLifecycleEvent('challenge_selected', {
-      challengeId: chosen.id,
-      roundNumber: this.roundNumber,
-      activePlayerId: this.activePlayerId,
-    });
-    this.emitLifecycleEvent('video_loading', { challengeId: chosen.id });
-
-    this.armVideoLoadSafetyTimeout(chosen.id);
-  }
-
-  // ─── TV Video Lifecycle Synchronization ─────────────────────────────────────
-
-  handleVideoStatus(
-    socketId: string,
-    payload: {
-      sessionId: string;
-      challengeId: string;
-      status: 'loading' | 'seeking' | 'paused_ready' | 'error';
-      errorCode?: number;
-    }
-  ) {
-    const state = this.room.sceneFreezeState;
-    if (
-      this.stopped ||
-      this.room.phase !== 'playing' ||
-      !state ||
-      !this.currentChallenge ||
-      payload.sessionId !== this.sessionId ||
-      payload.challengeId !== this.currentChallenge.id
-    ) {
-      return;
-    }
-
-    const sender = this.room.players.find((p) => p.id === socketId);
-    if (!sender?.isHost) return;
-
-    if (
-      state.fsmState !== 'LOADING_VIDEO' &&
-      state.fsmState !== 'SEEKING_TO_TIMESTAMP' &&
-      state.fsmState !== 'PREPARING_GUESS'
-    ) {
-      return;
-    }
-
-    if (payload.status === 'loading') {
-      this.fsmState = 'LOADING_VIDEO';
-      state.fsmState = 'LOADING_VIDEO';
-      this.broadcastState();
-      return;
-    }
-
-    if (payload.status === 'seeking') {
-      this.fsmState = 'SEEKING_TO_TIMESTAMP';
-      state.fsmState = 'SEEKING_TO_TIMESTAMP';
-      this.broadcastState();
-      return;
-    }
-
-    if (payload.status === 'error') {
-      this.clearVideoLoadTimeout();
-      this.failedChallengeIds.add(this.currentChallenge.id);
-      console.warn(
-        `[SceneFreeze:${this.room.code}] YouTube challenge ${this.currentChallenge.id} failed (code ${payload.errorCode ?? 'unknown'}). Skipping without revealing title.`
-      );
-      this.selectChallengeForTurn(
-        'Video unavailable or embedding restricted — skipped automatically to another scene.'
-      );
-      return;
-    }
-
-    if (payload.status === 'paused_ready') {
-      this.clearVideoLoadTimeout();
-      this.fsmState = 'PREPARING_GUESS';
-      state.fsmState = 'PREPARING_GUESS';
-      state.skipNotice = null;
-      this.broadcastState();
-      this.emitLifecycleEvent('video_ready', { challengeId: this.currentChallenge.id });
-
-      // Transition immediately to active GUESSING and start authoritative countdown
-      this.fsmState = 'GUESSING';
-      state.fsmState = 'GUESSING';
-      state.timerDeadlineMs = Date.now() + this.settings.roundDurationSeconds * 1000;
-      this.broadcastState();
-      this.emitLifecycleEvent('guessing_started', {
-        challengeId: this.currentChallenge.id,
-        activePlayerId: this.activePlayerId,
-        durationSeconds: this.settings.roundDurationSeconds,
-      });
-
-      this.startCountdown(this.settings.roundDurationSeconds, () => {
-        this.handleGuessTimeout();
-      });
-    }
-  }
-
-  // ─── Answer Submission & Turn Advancement ───────────────────────────────────
-
-  submitAnswer(
-    socketId: string,
-    rawGuess: string,
-    clientSessionId: string,
-    clientChallengeId: string
-  ): SceneFreezeAnswerOutcome {
-    const state = this.room.sceneFreezeState;
-    if (
-      this.stopped ||
-      this.room.phase !== 'playing' ||
-      !state ||
-      !this.currentChallenge
-    ) {
-      return {
-        challengeId: clientChallengeId,
-        isCorrect: false,
-        message: 'No active challenge right now.',
-        pointsAwarded: 0,
-        earlyRejected: true,
-      };
-    }
-
-    if (clientSessionId !== this.sessionId || clientChallengeId !== this.currentChallenge.id) {
-      return {
-        challengeId: clientChallengeId,
-        isCorrect: false,
-        message: 'Challenge session mismatch or round already ended.',
-        pointsAwarded: 0,
-        earlyRejected: true,
-      };
-    }
-
-    if (state.fsmState !== 'GUESSING') {
-      return {
-        challengeId: this.currentChallenge.id,
-        isCorrect: false,
-        message: 'Wait until the scene frame is paused and guessing begins.',
-        pointsAwarded: 0,
-        earlyRejected: true,
-      };
-    }
-
-    if (socketId !== this.activePlayerId) {
-      return {
-        challengeId: this.currentChallenge.id,
-        isCorrect: false,
-        message: `It is ${state.activePlayerName ?? 'another player'}'s turn!`,
-        pointsAwarded: 0,
-        earlyRejected: true,
-      };
-    }
-
-    if (this.hasAnsweredCurrentChallenge) {
-      return {
-        challengeId: this.currentChallenge.id,
-        isCorrect: false,
-        message: 'You already submitted an answer for this scene.',
-        pointsAwarded: 0,
-        earlyRejected: true,
-      };
-    }
-
-    const trimmed = rawGuess.trim();
-    if (!trimmed) {
-      return {
-        challengeId: this.currentChallenge.id,
-        isCorrect: false,
-        message: 'Please enter a movie title before submitting.',
-        pointsAwarded: 0,
-        earlyRejected: true,
-      };
-    }
-
-    // Lock challenge & stop countdown immediately (prevents duplicate submissions & race conditions)
-    this.hasAnsweredCurrentChallenge = true;
-    this.stopTimerInterval();
-    this.fsmState = 'VALIDATING_ANSWER';
-    state.fsmState = 'VALIDATING_ANSWER';
-    state.hasAnsweredCurrentChallenge = true;
-    state.timerDeadlineMs = null;
-    this.broadcastState();
-
-    this.emitLifecycleEvent('answer_submitted', {
-      playerId: socketId,
-      challengeId: this.currentChallenge.id,
-    });
-
-    const movie = this.db.getMovieById(this.currentChallenge.movie_id);
-    if (!movie) {
-      this.selectChallengeForTurn('Scene metadata missing — moving to next scene.');
-      return {
-        challengeId: this.currentChallenge.id,
-        isCorrect: false,
-        message: 'Challenge unavailable.',
-        pointsAwarded: 0,
-      };
-    }
-
-    const isCorrect = validateSceneFreezeAnswer(trimmed, movie);
-    const pointsAwarded = isCorrect ? this.settings.pointsPerCorrect : 0;
-
-    const player = this.room.players.find((p) => p.id === socketId);
-    if (player && pointsAwarded > 0) {
-      player.score += pointsAwarded;
-    }
-
-    this.fsmState = 'SHOWING_RESULT';
-    state.fsmState = 'SHOWING_RESULT';
-    state.lastResult = {
-      isCorrect,
-      timedOut: false,
-      submittedGuess: trimmed,
-      playerId: socketId,
-      playerName: player?.name ?? 'Player',
-      pointsAwarded,
-      title: movie.title,
-      originalTitle: movie.original_title,
-      releaseYear: movie.release_year,
-      director: movie.director,
-    };
-
-    const outcome: SceneFreezeAnswerOutcome = {
-      challengeId: this.currentChallenge.id,
-      isCorrect,
-      pointsAwarded,
-      message: isCorrect
-        ? `Correct! "${movie.original_title}" (+${pointsAwarded} pt${pointsAwarded > 1 ? 's' : ''})`
-        : `Incorrect! The movie was "${movie.original_title}".`,
-    };
-
-    this.io.to(this.room.code).emit('scene-freeze:answer-result', outcome);
-    this.emitLifecycleEvent('answer_result', {
-      playerId: socketId,
-      isCorrect,
-      pointsAwarded,
-    });
-    if (pointsAwarded > 0) {
-      this.emitLifecycleEvent('score_updated', {
-        playerId: socketId,
-        score: player?.score ?? 0,
-      });
-    }
-
-    this.broadcastState();
-    this.broadcastRoom();
-
-    this.schedulePostResultTransition(player ?? null);
-    return outcome;
-  }
-
-  private handleGuessTimeout() {
-    const state = this.room.sceneFreezeState;
-    if (
-      this.stopped ||
-      this.room.phase !== 'playing' ||
-      !state ||
-      state.fsmState !== 'GUESSING' ||
-      this.hasAnsweredCurrentChallenge ||
-      !this.currentChallenge
-    ) {
-      return;
-    }
-
-    this.hasAnsweredCurrentChallenge = true;
-    this.stopTimerInterval();
-
-    const movie = this.db.getMovieById(this.currentChallenge.movie_id);
-    const activePlayer = this.room.players.find((p) => p.id === this.activePlayerId) ?? null;
-
-    this.fsmState = 'SHOWING_RESULT';
-    state.fsmState = 'SHOWING_RESULT';
-    state.hasAnsweredCurrentChallenge = true;
-    state.timerDeadlineMs = null;
-    state.lastResult = {
-      isCorrect: false,
-      timedOut: true,
-      submittedGuess: null,
-      playerId: this.activePlayerId ?? '',
-      playerName: activePlayer?.name ?? 'Player',
-      pointsAwarded: 0,
-      title: movie?.title ?? '',
-      originalTitle: movie?.original_title ?? '',
-      releaseYear: movie?.release_year ?? 0,
-      director: movie?.director,
-    };
-
-    const outcome: SceneFreezeAnswerOutcome = {
-      challengeId: this.currentChallenge.id,
-      isCorrect: false,
-      pointsAwarded: 0,
-      message: `Time's up! The movie was "${movie?.original_title ?? 'Unknown'}".`,
-    };
-
-    this.io.to(this.room.code).emit('scene-freeze:answer-result', outcome);
-    this.emitLifecycleEvent('answer_result', {
-      playerId: this.activePlayerId,
-      isCorrect: false,
-      timedOut: true,
-      pointsAwarded: 0,
-    });
-    this.broadcastState();
-
-    this.schedulePostResultTransition(activePlayer);
-  }
-
-  private schedulePostResultTransition(activePlayer: Player | null) {
-    this.stopAutoAdvanceTimer();
-    this.autoAdvanceTimer = setTimeout(() => {
-      if (this.stopped || this.room.phase !== 'playing') return;
-
-      // Check win / completion condition
-      if (this.settings.mode === 'single') {
-        if (this.roundNumber >= this.settings.winningScore) {
-          this.completeGame();
-          return;
-        }
-      } else if (activePlayer && activePlayer.score >= this.settings.winningScore) {
-        this.completeGame();
-        return;
-      }
-
-      this.advanceToNextTurn();
-    }, this.resultDelayMs);
-  }
-
-  advanceToNextTurn() {
-    const state = this.room.sceneFreezeState;
-    if (this.stopped || this.room.phase !== 'playing' || !state) return;
-
-    this.fsmState = 'NEXT_PLAYER';
-    state.fsmState = 'NEXT_PLAYER';
-    this.broadcastState();
-
-    if (this.playerQueueIds.length > 0) {
-      this.currentTurnIndex = (this.currentTurnIndex + 1) % this.playerQueueIds.length;
-      this.activePlayerId = this.playerQueueIds[this.currentTurnIndex];
-    } else {
-      this.activePlayerId = null;
-    }
-
-    state.activePlayerId = this.activePlayerId;
-    state.activePlayerName = this.getPlayerName(this.activePlayerId);
-    this.emitLifecycleEvent('player_turn_changed', {
-      activePlayerId: this.activePlayerId,
-      activePlayerName: state.activePlayerName,
-    });
-
-    this.selectChallengeForTurn();
-  }
-
-  private completeGame() {
-    this.stopTimers();
-    this.fsmState = 'GAME_COMPLETED';
-    this.room.phase = 'game-end';
-
-    const participants = this.room.players.filter((p) => !p.isHost);
-    const leaderboard = [...participants].sort((a, b) => b.score - a.score);
-    const topPlayer = leaderboard[0] ?? null;
-
-    if (this.room.sceneFreezeState) {
-      this.room.sceneFreezeState.fsmState = 'GAME_COMPLETED';
-      this.room.sceneFreezeState.activePlayerId = null;
-      this.room.sceneFreezeState.activePlayerName = null;
-      this.room.sceneFreezeState.timerDeadlineMs = null;
-      this.room.sceneFreezeState.winnerId = topPlayer?.id ?? null;
-      this.room.sceneFreezeState.winnerName = topPlayer?.name ?? null;
-    }
-
-    this.broadcastState();
-    this.emitLifecycleEvent('game_completed', {
-      winnerId: topPlayer?.id ?? null,
-      winnerName: topPlayer?.name ?? null,
-    });
-    this.io.to(this.room.code).emit('game:end', { leaderboard });
-    this.broadcastRoom();
-  }
-
-  // ─── Reconnection & Cleanup ─────────────────────────────────────────────────
-
-  handlePlayerReconnect(oldSocketId: string, newSocketId: string, _player: Player) {
-    this.playerQueueIds = this.playerQueueIds.map((id) => (id === oldSocketId ? newSocketId : id));
-    if (this.activePlayerId === oldSocketId) {
-      this.activePlayerId = newSocketId;
-    }
-
-    if (this.room.sceneFreezeState) {
-      this.room.sceneFreezeState.playerQueueIds = [...this.playerQueueIds];
-      if (this.room.sceneFreezeState.activePlayerId === oldSocketId) {
-        this.room.sceneFreezeState.activePlayerId = newSocketId;
-        this.room.sceneFreezeState.activePlayerName = this.getPlayerName(newSocketId);
-      }
-      if (this.room.sceneFreezeState.winnerId === oldSocketId) {
-        this.room.sceneFreezeState.winnerId = newSocketId;
-      }
-      if (this.room.sceneFreezeState.lastResult?.playerId === oldSocketId) {
-        this.room.sceneFreezeState.lastResult.playerId = newSocketId;
-      }
-    }
-
-    this.io.to(newSocketId).emit('scene-freeze:state', this.getPublicState());
-    this.io.to(newSocketId).emit('timer:tick', { remaining: this.remainingSeconds });
-  }
-
-  stop() {
-    this.stopped = true;
-    this.stopTimers();
-  }
-
-  destroy() {
-    this.stop();
-  }
-
-  // ─── Internal Helpers ───────────────────────────────────────────────────────
-
-  private getPlayerName(playerId: string | null): string | null {
-    if (!playerId) return null;
-    return this.room.players.find((p) => p.id === playerId)?.name ?? null;
-  }
-
-  private broadcastState() {
-    if (!this.room.sceneFreezeState) return;
-    this.io.to(this.room.code).emit('scene-freeze:state', this.getPublicState());
-  }
-
-  private emitLifecycleEvent(type: SceneFreezeEventType, detail?: Record<string, unknown>) {
-    this.io.to(this.room.code).emit('scene-freeze:event', {
-      type,
-      sessionId: this.sessionId,
-      detail,
-    });
-  }
-
-  private getPublicRoom() {
-    const { currentWord: _cw, ...pub } = this.room;
-    return pub;
-  }
-
-  private broadcastRoom() {
-    this.io.to(this.room.code).emit('room:updated', this.getPublicRoom());
-  }
-
-  private startCountdown(durationSeconds: number, onComplete: () => void) {
-    this.stopTimerInterval();
-    this.remainingSeconds = durationSeconds;
-    this.io.to(this.room.code).emit('timer:tick', { remaining: this.remainingSeconds });
-
-    this.timerInterval = setInterval(() => {
-      if (this.stopped || this.fsmState !== 'GUESSING') return;
-      this.remainingSeconds -= 1;
-      this.io
-        .to(this.room.code)
-        .emit('timer:tick', { remaining: Math.max(0, this.remainingSeconds) });
-
-      if (this.remainingSeconds <= 0) {
-        this.stopTimerInterval();
-        onComplete();
-      }
-    }, this.tickIntervalMs);
-  }
-
-  private armVideoLoadSafetyTimeout(challengeId: string) {
-    this.clearVideoLoadTimeout();
-    this.videoLoadTimer = setTimeout(() => {
-      if (
-        this.stopped ||
-        this.room.phase !== 'playing' ||
-        !this.currentChallenge ||
-        this.currentChallenge.id !== challengeId
-      ) {
-        return;
-      }
-      if (
-        this.fsmState === 'LOADING_VIDEO' ||
-        this.fsmState === 'SEEKING_TO_TIMESTAMP'
-      ) {
-        this.failedChallengeIds.add(challengeId);
-        this.selectChallengeForTurn(
-          'Video timed out loading/seeking — skipped cleanly to another scene.'
-        );
-      }
-    }, this.videoLoadTimeoutMs);
-  }
-
-  private clearVideoLoadTimeout() {
-    if (this.videoLoadTimer) {
-      clearTimeout(this.videoLoadTimer);
-      this.videoLoadTimer = null;
-    }
-  }
-
-  private stopTimerInterval() {
-    if (this.timerInterval) {
-      clearInterval(this.timerInterval);
-      this.timerInterval = null;
-    }
-  }
-
-  private stopAutoAdvanceTimer() {
-    if (this.autoAdvanceTimer) {
-      clearTimeout(this.autoAdvanceTimer);
-      this.autoAdvanceTimer = null;
-    }
-  }
-
-  private stopTimers() {
-    this.stopTimerInterval();
-    this.stopAutoAdvanceTimer();
-    this.clearVideoLoadTimeout();
+  private broadcastState(): void {
+    if (this.stopped) return;
+    const pub = this.getPublicState();
+    this.room.sceneFreezeState = pub;
+    this.io.to(this.room.code).emit('scene-freeze:state', pub);
   }
 }

@@ -1,605 +1,429 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { QRCodeSVG } from 'qrcode.react';
+import type { SceneFreezeMode, SceneFreezePublicState } from '@chitram/shared';
 import { getSocket } from '../lib/socket';
 import { useGameStore } from '../store/gameStore';
 import YouTubeFramePlayer from '../components/YouTubeFramePlayer';
-import type { SceneFreezeMode, SceneFreezeSettings, SceneFreezeDifficultyFilter } from '@chitram/shared';
-
-const MODE_OPTIONS: Array<{ id: SceneFreezeMode; title: string; subtitle: string }> = [
-  { id: 'single', title: 'Single Player', subtitle: '1 Player • Configured rounds' },
-  { id: 'two-player', title: 'Two Players', subtitle: '2 Players • Player A vs Player B' },
-  { id: 'multiplayer', title: 'Multiplayer', subtitle: '3–8 Players • Round-robin queue' },
-];
-
-const DIFFICULTY_OPTIONS: Array<{ id: SceneFreezeDifficultyFilter; label: string }> = [
-  { id: 'mixed', label: 'Mixed' },
-  { id: 'easy', label: 'Easy' },
-  { id: 'medium', label: 'Medium' },
-  { id: 'hard', label: 'Hard' },
-];
-
-const WINNING_SCORE_OPTIONS = [3, 5, 7, 10];
-const TIMER_OPTIONS = [15, 20, 30, 45];
 
 interface Props {
   hostIP: string;
 }
 
+const MODE_OPTIONS: { value: SceneFreezeMode; label: string; desc: string }[] = [
+  { value: 'single', label: 'Single Player', desc: '1 player picks HH:MM:SS and types answer' },
+  { value: 'two-player', label: 'Two Players', desc: 'Alternate turns • Speak aloud, opponent judges' },
+  { value: 'multiplayer', label: 'Multiplayer (3–8)', desc: 'Turn queue • Speak aloud, opponents judge' },
+];
+
 export default function SceneFreezeTVScreen({ hostIP }: Props) {
   const navigate = useNavigate();
-  const { room, connected, sceneFreezeState, timerRemaining } = useGameStore();
+  const { room, myId, connected, sceneFreezeState, reset } = useGameStore();
+  const sfState: SceneFreezePublicState | undefined = sceneFreezeState ?? room?.sceneFreezeState;
 
-  const [showExitConfirm, setShowExitConfirm] = useState(false);
-  const [showResetConfirm, setShowResetConfirm] = useState(false);
-  const [activeDbCount, setActiveDbCount] = useState<number | null>(null);
+  const [countdown, setCountdown] = useState(0);
+  const timerHandleRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    fetch('/api/scene-freeze/stats')
-      .then((r) => r.json())
-      .then((d) => setActiveDbCount(typeof d.activeChallenges === 'number' ? d.activeChallenges : 0))
-      .catch(() => setActiveDbCount(null));
-  }, []);
+    if (timerHandleRef.current) clearInterval(timerHandleRef.current);
 
-  if (!room) return null;
+    if (!sfState || sfState.fsmState !== 'GUESSING' || !sfState.timerDeadlineMs) {
+      setCountdown(0);
+      return;
+    }
 
-  const players = room.players.filter((p) => !p.isHost);
-  const settings: SceneFreezeSettings = room.sceneFreezeSettings ?? {
-    mode: 'multiplayer',
-    difficulty: 'mixed',
-    winningScore: 5,
-    roundDurationSeconds: 30,
-    pointsPerCorrect: 1,
-  };
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((sfState.timerDeadlineMs! - Date.now()) / 1000));
+      setCountdown(rem);
+    };
+    tick();
+    timerHandleRef.current = setInterval(tick, 250);
 
-  const validPlayerCount =
-    settings.mode === 'single'
-      ? players.length >= 1
-      : settings.mode === 'two-player'
-        ? players.length === 2
-        : players.length >= 3 && players.length <= 8;
+    return () => {
+      if (timerHandleRef.current) clearInterval(timerHandleRef.current);
+    };
+  }, [sfState?.fsmState, sfState?.timerDeadlineMs]);
 
-  const canStart = validPlayerCount && (activeDbCount === null || activeDbCount > 0);
-
-  function updateSettings(patch: Partial<SceneFreezeSettings>) {
-    getSocket().emit('scene-freeze:update-settings', patch);
+  if (!room) {
+    return (
+      <div className="min-h-screen bg-[#0c0a09] text-white flex items-center justify-center">
+        <p className="text-white/60">Waiting for Scene Freeze room state…</p>
+      </div>
+    );
   }
 
-  function startGame() {
-    if (!canStart) return;
-    getSocket().emit('scene-freeze:start-game');
-  }
+  const sock = getSocket();
+  const isHost = room.players.some((p) => p.id === myId && p.isHost);
+  const joinedPlayers = room.players.filter((p) => !p.isHost);
 
-  function restartGame() {
-    getSocket().emit('scene-freeze:restart-game');
-  }
-
-  function confirmExit() {
-    getSocket().emit('room:terminate');
-    sessionStorage.removeItem('chitram_tv_host');
-    useGameStore.getState().reset();
-    setShowExitConfirm(false);
+  function handleBackHome() {
+    sock.emit('room:terminate');
+    reset();
     navigate('/');
   }
 
-  function confirmForceReset() {
-    getSocket().emit('room:force-reset', { roomCode: room?.code, hostToken: room?.hostToken });
-    sessionStorage.removeItem('chitram_tv_host');
-    useGameStore.getState().reset();
-    setShowResetConfirm(false);
-    navigate('/');
-  }
+  // ── LOBBY VIEW ─────────────────────────────────────────────────────────────
+  if (room.phase === 'lobby' || !sfState || sfState.fsmState === 'WAITING_FOR_PLAYERS') {
+    const mode: SceneFreezeMode = sfState?.mode ?? room.sceneFreezeSettings?.mode ?? 'multiplayer';
+    const winningScore = sfState?.winningScore ?? room.sceneFreezeSettings?.winningScore ?? 5;
+    const roundDurationSeconds = sfState?.roundDurationSeconds ?? room.sceneFreezeSettings?.roundDurationSeconds ?? 30;
 
-  const renderModals = () => (
-    <>
-      {showExitConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-[#1a0f1e] border-2 border-white/20 rounded-3xl p-8 max-w-lg w-full text-center shadow-2xl space-y-5">
-            <div className="text-5xl">🚪</div>
-            <div>
-              <h3 className="text-2xl font-black text-white">Exit Game?</h3>
-              <p className="text-red-400 font-bold mt-1">കളി അവസാനിപ്പിക്കണോ?</p>
-            </div>
-            <p className="text-white/70 text-sm">
-              This will end the game session for all connected players and return everyone to the home screen.
-            </p>
-            <div className="flex gap-4 pt-2">
-              <button
-                onClick={() => setShowExitConfirm(false)}
-                className="flex-1 py-3 text-sm font-bold bg-white/10 hover:bg-white/20 text-white rounded-xl"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={confirmExit}
-                className="flex-1 py-3 text-sm font-black bg-red-600 hover:bg-red-500 text-white rounded-xl"
-              >
-                Yes, Exit Game
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showResetConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-[#1a0f1e] border-2 border-red-500/40 rounded-3xl p-8 max-w-lg w-full text-center shadow-2xl space-y-5">
-            <div className="text-5xl">⚠️</div>
-            <h3 className="text-2xl font-black text-red-400">Force Reset Session?</h3>
-            <p className="text-white/70 text-sm">
-              Clears active session state and returns all clients cleanly.
-            </p>
-            <div className="flex gap-4 pt-2">
-              <button
-                onClick={() => setShowResetConfirm(false)}
-                className="flex-1 py-3 text-sm font-bold bg-white/10 text-white rounded-xl"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={confirmForceReset}
-                className="flex-1 py-3 text-sm font-black bg-red-600 text-white rounded-xl"
-              >
-                Force Reset
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </>
-  );
-
-  // ──────────────────────────────────────────────────────────────────────────
-  // VIEW 1: LOBBY / WAITING_FOR_PLAYERS
-  // ──────────────────────────────────────────────────────────────────────────
-  if (room.phase === 'lobby' || !sceneFreezeState || sceneFreezeState.fsmState === 'WAITING_FOR_PLAYERS') {
-    const isHostedDomain =
-      typeof window !== 'undefined' &&
-      window.location.hostname !== 'localhost' &&
-      window.location.hostname !== '127.0.0.1';
+    const isHostedDomain = typeof window !== 'undefined'
+      && window.location.hostname !== 'localhost'
+      && window.location.hostname !== '127.0.0.1';
 
     const joinUrl = isHostedDomain
       ? `${window.location.origin}/lobby?room=${room.code}`
       : `http://${hostIP || 'localhost'}:3000/lobby?room=${room.code}`;
 
-    const displayUrl = isHostedDomain
-      ? window.location.host
-      : hostIP
-        ? `http://${hostIP}:3000`
-        : 'getting IP…';
-
-    const playerRequirementHint =
-      settings.mode === 'single'
-        ? 'Needs at least 1 player'
-        : settings.mode === 'two-player'
-          ? 'Needs exactly 2 players'
-          : 'Needs 3–8 players';
+    const minNeeded = mode === 'single' ? 1 : 2;
+    const canStart = joinedPlayers.length >= minNeeded;
 
     return (
-      <div className="h-full flex flex-col bg-gradient-to-br from-gray-950 via-slate-900 to-gray-950 overflow-hidden select-none">
-        {renderModals()}
-        {/* Header */}
-        <div className="flex items-center justify-between px-8 pt-5 pb-3 border-b border-white/10">
+      <div className="min-h-screen bg-gradient-to-br from-[#0c0a09] via-[#171215] to-[#0a0f18] text-white p-6 md:p-10 flex flex-col gap-6">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
-            <button onClick={() => setShowExitConfirm(true)} className="btn-secondary text-sm py-2 px-4 font-semibold">
-              ← Home
+            <button
+              onClick={handleBackHome}
+              className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-sm font-bold flex items-center gap-2 transition"
+            >
+              🏠 Home
             </button>
-            <div className="flex items-center gap-3">
-              <span className="text-4xl">🎞️🎬</span>
-              <div>
-                <h1 className="text-3xl font-extrabold text-white tracking-tight">
-                  Scene Freeze – Malayalam Cinema
-                </h1>
-                <p className="ml-text text-amber-300 text-sm font-semibold">
-                  യഥാർത്ഥ സിനിമാ രംഗം കണ്ടു സിനിമ കണ്ടെത്തൂ!
-                </p>
-              </div>
+            <div>
+              <h1 className="text-3xl md:text-4xl font-black text-amber-300 flex items-center gap-2.5">
+                🎬 Scene Freeze – Frame Challenge
+              </h1>
+              <p className="text-sm text-white/60">
+                Players enter any <span className="font-mono text-amber-200">HH:MM:SS</span> timestamp on their phone to freeze a Malayalam movie scene!
+              </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => navigate('/admin/scene-freeze')}
-              className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-amber-300 border border-amber-400/30"
-            >
-              ⚙️ Movie Admin ({activeDbCount ?? '…'} active)
-            </button>
-            <div className="flex items-center gap-2 bg-white/5 border border-white/10 rounded-full px-4 py-2">
-              <span className={`w-3 h-3 rounded-full ${connected ? 'bg-green-400 animate-pulse' : 'bg-red-400'}`} />
-              <span className="text-white/80 font-medium text-sm">{players.length} joined</span>
-            </div>
-            <button
-              onClick={() => setShowResetConfirm(true)}
-              className="text-[11px] text-white/30 hover:text-red-400 border border-white/10 px-2.5 py-1.5 rounded-lg"
-            >
-              🔄 Reset
-            </button>
+          <div className="flex items-center gap-3 px-4 py-2 rounded-full bg-white/5 border border-white/10">
+            <span className={`w-2.5 h-2.5 rounded-full ${connected ? 'bg-emerald-400 animate-pulse' : 'bg-red-400'}`} />
+            <span className="text-sm font-semibold">{joinedPlayers.length} player{joinedPlayers.length !== 1 ? 's' : ''} joined</span>
           </div>
         </div>
 
-        {/* Main Setup */}
-        <div className="flex-1 flex gap-6 p-6 min-h-0 overflow-hidden">
-          {/* Left: QR */}
-          <div className="w-72 shrink-0 bg-white/5 border border-white/10 p-5 rounded-3xl flex flex-col items-center justify-center gap-3.5 text-center">
-            <p className="text-white/60 text-xs uppercase tracking-widest font-bold">Join Room</p>
-            <div className="bg-white p-3 rounded-2xl shadow-2xl">
-              <QRCodeSVG value={joinUrl} size={170} level="M" />
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* QR & Join Code */}
+          <div className="lg:col-span-5 bg-white/5 border border-white/15 rounded-3xl p-6 flex flex-col items-center text-center gap-5">
+            <div className="bg-white p-4 rounded-2xl shadow-2xl">
+              <QRCodeSVG value={joinUrl} size={210} level="M" />
             </div>
             <div>
-              <p className="text-white/40 text-xs">Go to:</p>
-              <p className="text-amber-300 font-bold text-xs tracking-wide">{displayUrl}</p>
-            </div>
-            <div className="bg-white/10 border border-white/15 px-5 py-2 rounded-2xl w-full">
-              <p className="text-white/40 text-[10px] uppercase tracking-widest font-bold">Room Code</p>
-              <p className="text-3xl font-mono font-black text-white tracking-[0.2em]">{room.code}</p>
-            </div>
-          </div>
-
-          {/* Middle: Players Queue + DB Alert */}
-          <div className="flex-1 bg-white/5 border border-white/10 rounded-3xl p-6 flex flex-col gap-4 overflow-hidden">
-            <div className="flex items-center justify-between">
-              <h2 className="text-white font-bold text-lg">
-                Player Turn Queue ({players.length})
-              </h2>
-              <span className={`text-xs font-bold ${validPlayerCount ? 'text-emerald-400' : 'text-amber-400'}`}>
-                {playerRequirementHint}
-              </span>
+              <p className="text-xs uppercase tracking-[0.25em] text-white/50 font-bold">Room Code</p>
+              <p className="text-5xl font-black tracking-[0.2em] text-amber-300 mt-1">{room.code}</p>
+              <p className="text-xs text-white/50 mt-2 break-all">{joinUrl}</p>
             </div>
 
-            {activeDbCount === 0 && (
-              <div className="bg-amber-500/15 border border-amber-400/50 rounded-2xl p-4 flex items-center justify-between gap-4">
-                <div className="text-xs text-amber-200">
-                  <strong>No verified movie scenes in database yet.</strong> Add real Malayalam movie YouTube clips & timestamps in Admin before starting.
+            <div className="w-full border-t border-white/10 pt-4">
+              <p className="text-xs font-bold uppercase tracking-wider text-white/50 mb-2">
+                Joined Players ({joinedPlayers.length})
+              </p>
+              {joinedPlayers.length === 0 ? (
+                <p className="text-xs text-white/40 italic">Scan QR code from your phone to join…</p>
+              ) : (
+                <div className="flex flex-wrap justify-center gap-2">
+                  {joinedPlayers.map((p) => (
+                    <span key={p.id} className="px-3.5 py-1.5 rounded-full bg-amber-400/15 border border-amber-400/35 text-sm font-bold text-amber-200">
+                      {p.name}
+                    </span>
+                  ))}
                 </div>
-                <button
-                  onClick={() => navigate('/admin/scene-freeze')}
-                  className="shrink-0 px-3.5 py-2 rounded-xl bg-amber-500 text-black font-black text-xs"
-                >
-                  Open Admin
-                </button>
-              </div>
-            )}
-
-            {players.length === 0 ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-white/30 text-center gap-3">
-                <span className="text-6xl">📱</span>
-                <p className="text-base font-medium">Scan the QR code to join on phones!</p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 overflow-y-auto">
-                {players.map((p, idx) => (
-                  <div
-                    key={p.id}
-                    className="bg-white/10 border border-white/15 rounded-2xl p-4 flex items-center gap-3"
-                  >
-                    <div className="w-9 h-9 rounded-full bg-gradient-to-br from-amber-400 to-rose-500 flex items-center justify-center text-black font-black text-sm">
-                      #{idx + 1}
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-white font-bold truncate">{p.name}</p>
-                      <p className="text-xs text-emerald-400">Ready</p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+              )}
+            </div>
           </div>
 
-          {/* Right: Settings */}
-          <div className="w-96 shrink-0 bg-white/5 border border-white/10 rounded-3xl p-5 flex flex-col justify-between gap-4 overflow-y-auto">
-            <div className="space-y-4">
-              <h2 className="text-white font-bold text-lg">Game Setup</h2>
-
-              {/* Mode Selection */}
-              <div className="space-y-1.5">
-                <label className="text-xs uppercase tracking-wider font-bold text-white/55 block">Game Mode</label>
-                {MODE_OPTIONS.map((m) => (
+          {/* Setup Settings */}
+          <div className="lg:col-span-7 bg-white/5 border border-white/15 rounded-3xl p-6 space-y-6">
+            <div>
+              <h2 className="text-xs font-extrabold uppercase tracking-[0.2em] text-amber-300 mb-3">
+                1. Game Mode
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {MODE_OPTIONS.map((opt) => (
                   <button
-                    key={m.id}
-                    onClick={() => updateSettings({ mode: m.id })}
-                    className={`w-full text-left px-3.5 py-2.5 rounded-2xl border transition-all ${
-                      settings.mode === m.id
-                        ? 'bg-amber-500/20 border-amber-400'
-                        : 'bg-white/5 border-white/10 hover:bg-white/10'
-                    }`}
+                    key={opt.value}
+                    type="button"
+                    onClick={() => sock.emit('scene-freeze:update-settings', { mode: opt.value })}
+                    className={`text-left p-4 rounded-2xl border transition ${mode === opt.value ? 'bg-amber-400/20 border-amber-400 text-white' : 'bg-black/35 border-white/10 text-white/70 hover:bg-white/10'}`}
                   >
-                    <span className="font-black text-sm text-white block">{m.title}</span>
-                    <span className="text-[11px] text-white/60">{m.subtitle}</span>
+                    <p className="font-black text-sm">{opt.label}</p>
+                    <p className="text-[11px] text-white/60 mt-1">{opt.desc}</p>
                   </button>
                 ))}
               </div>
+            </div>
 
-              {/* Difficulty */}
-              <div className="space-y-1.5">
-                <label className="text-xs uppercase tracking-wider font-bold text-white/55 block">Difficulty</label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {DIFFICULTY_OPTIONS.map((d) => (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+              <div>
+                <h2 className="text-xs font-extrabold uppercase tracking-[0.2em] text-amber-300 mb-2.5">
+                  2. Winning Score
+                </h2>
+                <div className="flex flex-wrap gap-2">
+                  {[3, 5, 7, 10].map((pts) => (
                     <button
-                      key={d.id}
-                      onClick={() => updateSettings({ difficulty: d.id })}
-                      className={`py-2 rounded-xl text-xs font-bold border ${
-                        settings.difficulty === d.id
-                          ? 'bg-amber-500 text-black border-amber-300'
-                          : 'bg-white/5 text-white/70 border-white/10'
-                      }`}
+                      key={pts}
+                      type="button"
+                      onClick={() => sock.emit('scene-freeze:update-settings', { winningScore: pts })}
+                      className={`px-4 py-2.5 rounded-xl font-black text-sm border transition ${winningScore === pts ? 'bg-amber-400 text-gray-950 border-amber-300' : 'bg-black/40 text-white/75 border-white/15 hover:bg-white/10'}`}
                     >
-                      {d.label}
+                      {pts} pts
                     </button>
                   ))}
                 </div>
               </div>
 
-              {/* Target Score / Rounds & Timer */}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[11px] uppercase tracking-wider font-bold text-white/55 block mb-1.5">
-                    {settings.mode === 'single' ? 'Rounds' : 'Score to Win'}
-                  </label>
-                  <div className="grid grid-cols-4 gap-1">
-                    {WINNING_SCORE_OPTIONS.map((n) => (
-                      <button
-                        key={n}
-                        onClick={() => updateSettings({ winningScore: n })}
-                        className={`py-1.5 rounded-xl text-xs font-bold border ${
-                          settings.winningScore === n
-                            ? 'bg-emerald-500 text-black border-emerald-300'
-                            : 'bg-white/5 text-white/70 border-white/10'
-                        }`}
-                      >
-                        {n}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <label className="text-[11px] uppercase tracking-wider font-bold text-white/55 block mb-1.5">
-                    Time / Round
-                  </label>
-                  <div className="grid grid-cols-4 gap-1">
-                    {TIMER_OPTIONS.map((s) => (
-                      <button
-                        key={s}
-                        onClick={() => updateSettings({ roundDurationSeconds: s })}
-                        className={`py-1.5 rounded-xl text-xs font-bold border ${
-                          settings.roundDurationSeconds === s
-                            ? 'bg-cyan-500 text-black border-cyan-300'
-                            : 'bg-white/5 text-white/70 border-white/10'
-                        }`}
-                      >
-                        {s}s
-                      </button>
-                    ))}
-                  </div>
+              <div>
+                <h2 className="text-xs font-extrabold uppercase tracking-[0.2em] text-amber-300 mb-2.5">
+                  3. Guess Timer
+                </h2>
+                <div className="flex flex-wrap gap-2">
+                  {[15, 20, 30, 45, 60].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => sock.emit('scene-freeze:update-settings', { roundDurationSeconds: sec })}
+                      className={`px-3.5 py-2.5 rounded-xl font-black text-sm border transition ${roundDurationSeconds === sec ? 'bg-amber-400 text-gray-950 border-amber-300' : 'bg-black/40 text-white/75 border-white/15 hover:bg-white/10'}`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
                 </div>
               </div>
             </div>
 
-            <button
-              onClick={startGame}
-              disabled={!canStart}
-              className={`w-full py-4 rounded-2xl font-black text-lg transition-all shadow-xl ${
-                canStart
-                  ? 'bg-gradient-to-r from-amber-500 to-rose-500 text-black hover:scale-[1.01]'
-                  : 'bg-white/10 text-white/30 cursor-not-allowed'
-              }`}
-            >
-              {activeDbCount === 0
-                ? 'Add Scenes in Admin First'
-                : canStart
-                  ? '🎞️ Start Scene Freeze'
-                  : playerRequirementHint}
-            </button>
+            <div className="pt-2">
+              <button
+                type="button"
+                disabled={!canStart}
+                onClick={() => sock.emit('scene-freeze:start-game')}
+                className="w-full py-4 rounded-2xl bg-amber-400 hover:bg-amber-300 text-gray-950 font-black text-lg flex items-center justify-center gap-2.5 transition disabled:opacity-40 disabled:cursor-not-allowed shadow-xl"
+              >
+                ▶ {canStart ? 'Start Scene Freeze Match' : `Need at least ${minNeeded} player${minNeeded > 1 ? 's' : ''} to start`}
+              </button>
+            </div>
           </div>
         </div>
       </div>
     );
   }
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // VIEW 2: GAME COMPLETED (WINNER CELEBRATION)
-  // ──────────────────────────────────────────────────────────────────────────
-  if (room.phase === 'game-end' || sceneFreezeState.fsmState === 'GAME_COMPLETED') {
-    const ranked = [...players].sort((a, b) => b.score - a.score);
+  const participants = room.players
+    .filter((p) => sfState.playerQueueIds.includes(p.id) || !p.isHost)
+    .sort((a, b) => b.score - a.score);
+
+  // ── GAME COMPLETED ─────────────────────────────────────────────────────────
+  if (sfState.fsmState === 'GAME_COMPLETED') {
     return (
-      <div className="h-full flex flex-col bg-gradient-to-br from-gray-950 via-amber-950/20 to-gray-950 p-8 select-none overflow-hidden">
-        {renderModals()}
-        <div className="flex items-center justify-between mb-6">
-          <div className="flex items-center gap-3">
-            <span className="text-4xl">🏆</span>
-            <div>
-              <h1 className="text-3xl font-black text-white">Scene Freeze — Final Leaderboard</h1>
-              {sceneFreezeState.skipNotice && (
-                <p className="text-amber-300 text-xs">{sceneFreezeState.skipNotice}</p>
-              )}
-            </div>
+      <div className="min-h-screen bg-gradient-to-br from-[#0c0a09] via-[#1c130d] to-[#090d16] text-white p-8 flex flex-col items-center justify-center">
+        <div className="w-full max-w-3xl bg-white/5 border border-amber-400/25 rounded-3xl p-8 text-center space-y-6 shadow-2xl">
+          <div className="w-20 h-20 rounded-full bg-amber-400/20 border border-amber-300/40 flex items-center justify-center mx-auto text-4xl">
+            🏆
+          </div>
+          <div>
+            <p className="text-xs uppercase tracking-[0.25em] text-amber-300 font-bold">Scene Freeze Final Leaderboard</p>
+            <h1 className="text-4xl md:text-5xl font-black mt-2 flex items-center justify-center gap-3">
+              👑 {sfState.winnerName ? `${sfState.winnerName} Wins!` : 'Match Completed!'}
+            </h1>
           </div>
 
-          <div className="flex gap-3">
-            <button
-              onClick={restartGame}
-              className="px-6 py-3 rounded-2xl bg-gradient-to-r from-amber-500 to-rose-500 text-black font-black"
-            >
-              🔄 Play Again
-            </button>
-            <button onClick={() => setShowExitConfirm(true)} className="btn-secondary px-5 py-3 rounded-2xl font-bold">
-              ← Exit
-            </button>
-          </div>
-        </div>
-
-        <div className="flex-1 flex flex-col items-center justify-center gap-6 overflow-y-auto">
-          {sceneFreezeState.winnerName && (
-            <div className="bg-amber-500/15 border-2 border-amber-400/60 rounded-3xl px-12 py-7 text-center shadow-2xl">
-              <div className="text-6xl mb-2">🎬👑</div>
-              <p className="text-xs uppercase tracking-widest text-amber-300 font-black">Winner</p>
-              <h2 className="text-5xl font-black text-white mt-1">{sceneFreezeState.winnerName}</h2>
-            </div>
-          )}
-
-          <div className="w-full max-w-2xl bg-white/5 border border-white/10 rounded-3xl p-6 space-y-2.5">
-            {ranked.map((p, idx) => (
+          <div className="space-y-3 text-left">
+            {participants.map((p, idx) => (
               <div
                 key={p.id}
-                className={`flex items-center justify-between px-5 py-3.5 rounded-2xl border ${
-                  idx === 0 ? 'bg-amber-500/15 border-amber-400/50' : 'bg-white/5 border-white/10'
-                }`}
+                className={`flex items-center justify-between px-5 py-3.5 rounded-2xl border ${idx === 0 ? 'bg-amber-400/15 border-amber-400/50' : 'bg-black/40 border-white/10'}`}
               >
                 <div className="flex items-center gap-3">
-                  <span className="text-xl font-black text-white/60 w-7">#{idx + 1}</span>
-                  <span className="text-white font-bold text-lg">{p.name}</span>
+                  <span className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center font-black text-sm">
+                    #{idx + 1}
+                  </span>
+                  <span className="text-lg font-bold">{p.name}</span>
                 </div>
-                <span className="font-mono font-black text-amber-300 text-xl">{p.score} pts</span>
+                <span className="text-2xl font-black text-amber-300">{p.score} pts</span>
               </div>
             ))}
           </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
+            <button
+              onClick={() => sock.emit('scene-freeze:restart-game')}
+              className="px-7 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-gray-950 font-black flex items-center gap-2 transition"
+            >
+              🔄 Play Again
+            </button>
+            <button
+              onClick={handleBackHome}
+              className="px-7 py-3.5 rounded-2xl bg-white/10 hover:bg-white/20 text-white font-bold flex items-center gap-2 transition"
+            >
+              🏠 Exit Game
+            </button>
+          </div>
         </div>
       </div>
     );
   }
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // VIEW 3: ACTIVE CINEMATIC 16:9 GAMEPLAY (EMBEDDED YOUTUBE FRAME)
-  // ──────────────────────────────────────────────────────────────────────────
-  const challenge = sceneFreezeState.currentChallenge;
-  const fsm = sceneFreezeState.fsmState;
-  const sortedPlayers = [...players].sort((a, b) => b.score - a.score);
+  // ── ACTIVE GAMEPLAY ────────────────────────────────────────────────────────
+  const ch = sfState.currentChallenge;
+  const challengeKey = ch ? `${sfState.sessionId}_${ch.challengeId}` : '';
 
   return (
-    <div className="h-full flex flex-col bg-gradient-to-br from-black via-gray-950 to-slate-950 overflow-hidden select-none">
-      {renderModals()}
-
-      {/* Top HUD */}
-      <div className="flex items-center justify-between px-6 py-3 border-b border-white/10 bg-black/40">
+    <div className="min-h-screen bg-gradient-to-br from-[#0c0a09] via-[#171215] to-[#0a0f18] text-white p-5 md:p-7 flex flex-col gap-5">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <button onClick={() => setShowExitConfirm(true)} className="btn-secondary text-xs py-1.5 px-3">
-            ← Exit
-          </button>
-          <span className="px-3 py-1 rounded-full bg-white/10 text-xs font-bold text-white">
-            Round {sceneFreezeState.roundNumber}
-          </span>
-          <span className="px-3 py-1 rounded-full bg-amber-500/20 border border-amber-400/40 text-xs font-black text-amber-300">
-            🎯 {sceneFreezeState.activePlayerName ?? 'Player'}’s Turn
-          </span>
-          {challenge?.difficulty && (
-            <span className="px-2.5 py-1 rounded-full bg-white/5 text-[11px] uppercase font-bold text-white/60">
-              {challenge.difficulty}
-            </span>
-          )}
+          <div className="p-2.5 rounded-2xl bg-amber-400/15 border border-amber-400/30 text-2xl">
+            🎬
+          </div>
+          <div>
+            <h1 className="text-2xl md:text-3xl font-black tracking-tight text-amber-300">
+              Scene Freeze – Malayalam Cinema
+            </h1>
+            <p className="text-xs text-white/55">
+              Turn #{sfState.roundNumber} • Mode: {sfState.mode.toUpperCase()} • Target: {sfState.winningScore} pts
+              {ch?.timestampHms ? ` • Frozen @ ${ch.timestampHms}` : ''}
+            </p>
+          </div>
         </div>
 
         <div className="flex items-center gap-3">
-          <span className="text-xs text-white/50 font-semibold">
-            {sceneFreezeState.mode === 'single'
-              ? `Goal: ${sceneFreezeState.winningScore} rounds`
-              : `First to ${sceneFreezeState.winningScore} pts`}
-          </span>
-          <div
-            className={`px-4 py-1.5 rounded-xl font-mono font-black text-xl border ${
-              fsm === 'GUESSING' && timerRemaining <= 5
-                ? 'bg-red-600/30 border-red-400 text-red-200 animate-pulse'
-                : fsm === 'GUESSING'
-                  ? 'bg-white/10 border-white/20 text-white'
-                  : 'bg-white/5 border-white/10 text-white/50'
-            }`}
-          >
-            {fsm === 'GUESSING' ? `⏱ ${timerRemaining}s` : '⏳ Syncing'}
+          <div className="px-4 py-2 rounded-2xl bg-indigo-500/20 border border-indigo-400/40 flex items-center gap-2">
+            <span>👥</span>
+            <span className="text-sm font-bold text-indigo-100">
+              Active: <span className="text-amber-300">{sfState.activePlayerName || '—'}</span>
+            </span>
           </div>
-          <button
-            onClick={() => setShowResetConfirm(true)}
-            className="text-[11px] text-white/30 hover:text-red-400 border border-white/10 px-2 py-1 rounded-lg"
-          >
-            🔄
-          </button>
+
+          {sfState.fsmState === 'GUESSING' && (
+            <div className={`px-4 py-2 rounded-2xl border flex items-center gap-2 font-black text-xl ${countdown <= 7 ? 'bg-red-500/20 border-red-400 text-red-300 animate-pulse' : 'bg-white/10 border-white/20 text-white'}`}>
+              <span>⏱️</span>
+              {countdown}s
+            </div>
+          )}
+
+          {isHost && (
+            <button
+              onClick={handleBackHome}
+              className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold"
+            >
+              End Match
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Center Stage + Scoreboard */}
-      <div className="flex-1 flex gap-6 p-6 min-h-0 overflow-hidden items-center">
-        {/* Movie Frame Stage */}
-        <div className="flex-1 flex flex-col justify-center gap-3 min-w-0 max-w-5xl mx-auto">
-          {sceneFreezeState.skipNotice && (
-            <div className="bg-amber-500/20 border border-amber-400/40 rounded-xl px-4 py-2 text-xs font-semibold text-amber-200 text-center">
-              ⚠️ {sceneFreezeState.skipNotice}
-            </div>
-          )}
+      {sfState.skipNotice && (
+        <div className="px-4 py-2 rounded-xl bg-amber-500/15 border border-amber-400/35 text-xs text-amber-200 font-semibold">
+          {sfState.skipNotice}
+        </div>
+      )}
 
-          {challenge && (
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="lg:col-span-9 space-y-4">
+          {ch ? (
             <YouTubeFramePlayer
-              videoId={challenge.youtubeVideoId}
-              timestampSeconds={challenge.timestampSeconds}
-              challengeKey={`${sceneFreezeState.sessionId}-${challenge.challengeId}-${sceneFreezeState.roundNumber}`}
-              guessMaskEnabled={fsm !== 'SHOWING_RESULT'}
-              onStatusChange={(status) => {
-                getSocket().emit('scene-freeze:video-status', {
-                  sessionId: sceneFreezeState.sessionId,
-                  challengeId: challenge.challengeId,
+              videoId={ch.youtubeVideoId}
+              timestampSeconds={ch.timestampSeconds}
+              challengeKey={challengeKey}
+              guessMaskEnabled={sfState.fsmState !== 'SHOWING_RESULT'}
+              waitingTimestampLabel={`Waiting for ${sfState.activePlayerName || 'active player'} to enter HH:MM:SS on their phone…`}
+              onStatusChange={(status, meta) => {
+                sock.emit('scene-freeze:video-status', {
+                  sessionId: sfState.sessionId,
+                  challengeId: ch.challengeId,
                   status,
+                  durationSeconds: meta?.durationSeconds,
                 });
               }}
-              onEmbedError={(errorCode) => {
-                getSocket().emit('scene-freeze:video-status', {
-                  sessionId: sceneFreezeState.sessionId,
-                  challengeId: challenge.challengeId,
+              onEmbedError={(code) => {
+                sock.emit('scene-freeze:video-status', {
+                  sessionId: sfState.sessionId,
+                  challengeId: ch.challengeId,
                   status: 'error',
-                  errorCode,
+                  errorCode: code,
                 });
               }}
             />
+          ) : (
+            <div className="aspect-video rounded-2xl bg-black/50 border border-white/10 flex items-center justify-center">
+              <p className="text-white/50 font-semibold">Preparing next movie…</p>
+            </div>
           )}
 
-          {fsm === 'SHOWING_RESULT' && sceneFreezeState.lastResult && (
-            <div
-              className={`rounded-2xl p-5 border-2 text-center shadow-2xl animate-fade-in ${
-                sceneFreezeState.lastResult.isCorrect
-                  ? 'bg-emerald-950/70 border-emerald-400'
-                  : 'bg-red-950/70 border-red-400'
-              }`}
-            >
-              <p className="text-sm font-black uppercase tracking-widest">
-                {sceneFreezeState.lastResult.isCorrect ? (
-                  <span className="text-emerald-300">
-                    🎉 Correct! {sceneFreezeState.lastResult.playerName} +
-                    {sceneFreezeState.lastResult.pointsAwarded} pt
-                  </span>
-                ) : sceneFreezeState.lastResult.timedOut ? (
-                  <span className="text-red-300">⏰ Time’s Up! (0 pts)</span>
-                ) : (
-                  <span className="text-red-300">
-                    ❌ Incorrect guess: “{sceneFreezeState.lastResult.submittedGuess}”
-                  </span>
+          {sfState.fsmState === 'ENTERING_TIMESTAMP' && (
+            <div className="rounded-2xl bg-amber-500/15 border border-amber-400/40 px-5 py-4 text-center">
+              <p className="text-lg font-black text-amber-200">
+                ⏱️ {sfState.activePlayerName} is picking a timestamp (HH:MM:SS) on their phone…
+              </p>
+              <p className="text-xs text-white/60 mt-1">
+                Random Malayalam movie cued silently — the actual video frame appears once the timestamp is validated!
+              </p>
+            </div>
+          )}
+
+          {sfState.fsmState === 'GUESSING' && (
+            <div className="rounded-2xl bg-indigo-500/15 border border-indigo-400/40 px-5 py-4 text-center">
+              <p className="text-lg font-black text-white">
+                {sfState.mode === 'single'
+                  ? 'Type the Malayalam movie name on your controller!'
+                  : `🗣️ ${sfState.activePlayerName}, say the Malayalam movie name aloud! Opponents confirm on their phones.`}
+              </p>
+            </div>
+          )}
+
+          {sfState.fsmState === 'SHOWING_RESULT' && sfState.lastResult && (
+            <div className={`rounded-3xl border p-6 flex flex-wrap items-center justify-between gap-4 shadow-xl ${sfState.lastResult.isCorrect ? 'bg-emerald-500/15 border-emerald-400/50' : 'bg-red-500/15 border-red-400/45'}`}>
+              <div>
+                <p className={`text-sm font-black uppercase tracking-wider ${sfState.lastResult.isCorrect ? 'text-emerald-300' : 'text-red-300'}`}>
+                  {sfState.lastResult.isCorrect
+                    ? `Correct! +${sfState.lastResult.pointsAwarded} point for ${sfState.lastResult.playerName}`
+                    : sfState.lastResult.timedOut
+                      ? 'Time Expired — 0 points'
+                      : 'Incorrect — 0 points'}
+                </p>
+                <h2 className="text-3xl font-black text-white mt-1">
+                  {sfState.lastResult.title} ({sfState.lastResult.releaseYear})
+                </h2>
+                {sfState.lastResult.originalTitle !== sfState.lastResult.title && (
+                  <p className="text-lg text-amber-300 font-bold">{sfState.lastResult.originalTitle}</p>
                 )}
-              </p>
-              <h2 className="ml-text text-3xl font-black text-white mt-1">
-                {sceneFreezeState.lastResult.title}
-              </h2>
-              <p className="text-xl font-bold text-amber-300">
-                {sceneFreezeState.lastResult.originalTitle} ({sceneFreezeState.lastResult.releaseYear})
-              </p>
+                {sfState.lastResult.submittedGuess && (
+                  <p className="text-xs text-white/60 mt-1">{sfState.lastResult.submittedGuess}</p>
+                )}
+              </div>
+
+              {isHost && (
+                <button
+                  onClick={() => sock.emit('scene-freeze:next-turn')}
+                  className="px-5 py-3 rounded-2xl bg-white/15 hover:bg-white/25 font-black text-sm flex items-center gap-2"
+                >
+                  ⏭️ Next Turn
+                </button>
+              )}
             </div>
           )}
         </div>
 
-        {/* Live Scoreboard Sidebar */}
-        <div className="w-72 shrink-0 h-full max-h-[540px] bg-white/5 border border-white/10 rounded-3xl p-5 flex flex-col gap-3 overflow-y-auto">
-          <h3 className="text-xs uppercase tracking-widest font-bold text-white/60">Live Scoreboard</h3>
-          <div className="space-y-2">
-            {sortedPlayers.map((p) => {
-              const isTurn = p.id === sceneFreezeState.activePlayerId;
+        <div className="lg:col-span-3 bg-white/5 border border-white/10 rounded-3xl p-5 space-y-3">
+          <h2 className="text-xs font-extrabold uppercase tracking-[0.2em] text-amber-300 flex items-center gap-2">
+            🏆 Scoreboard
+          </h2>
+          <div className="space-y-2.5">
+            {participants.map((p) => {
+              const isTurn = p.id === sfState.activePlayerId;
               return (
                 <div
                   key={p.id}
-                  className={`px-4 py-3 rounded-2xl border flex items-center justify-between transition-all ${
-                    isTurn
-                      ? 'bg-amber-500/20 border-amber-400 shadow-lg'
-                      : 'bg-white/5 border-white/10'
-                  }`}
+                  className={`flex items-center justify-between px-4 py-3 rounded-2xl border transition ${isTurn ? 'bg-amber-400/20 border-amber-400 text-white' : 'bg-black/35 border-white/10 text-white/80'}`}
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span>{isTurn ? '🎯' : '🎬'}</span>
-                    <span className="text-white font-bold truncate">{p.name}</span>
+                  <div className="min-w-0">
+                    <p className="font-bold truncate">
+                      {isTurn ? '🎯 ' : ''}{p.name}
+                    </p>
+                    {p.isOnline === false && <p className="text-[10px] text-red-300">Reconnecting…</p>}
                   </div>
-                  <span className="font-mono font-black text-amber-300 text-lg">{p.score}</span>
+                  <span className="text-xl font-black text-amber-300">{p.score}</span>
                 </div>
               );
             })}

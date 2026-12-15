@@ -1,238 +1,266 @@
 import { Router } from 'express';
+import crypto from 'node:crypto';
+import type { SceneFreezeDatabase } from '../db/SceneFreezeDatabase';
 import {
+  parseTimestampHMS,
+  formatSecondsToHMS,
   validateSceneFreezeAnswer,
-  type SceneFreezeDatabase,
 } from '../db/SceneFreezeDatabase';
-import type { SceneFreezeChallengeRecord, SceneFreezeDifficulty } from '../db/migrations/001_init_scene_freeze';
 
 interface SinglePlayerSession {
   sessionId: string;
-  difficulty: SceneFreezeDifficulty | 'mixed';
+  playerName: string;
   totalRounds: number;
+  roundDurationSeconds: number;
   currentRound: number;
   score: number;
-  timerSeconds: number;
-  usedChallengeIds: Set<string>;
-  currentChallenge: SceneFreezeChallengeRecord | null;
+  correctCount: number;
+  stage: 'ENTERING_TIMESTAMP' | 'GUESSING' | 'SHOWING_RESULT' | 'GAME_COMPLETED';
+  usedMovieIds: Set<string>;
+  currentMovieId: string | null;
+  currentRoundToken: string | null;
+  videoDurationSeconds: number | null;
+  selectedTimestampSeconds: number | null;
+  selectedTimestampHms: string | null;
   roundAnswered: boolean;
-  completed: boolean;
-  createdAtMs: number;
+  roundDeadlineMs: number | null;
+  lastReveal: {
+    isCorrect: boolean;
+    timedOut: boolean;
+    submittedGuess: string | null;
+    title: string;
+    originalTitle: string;
+    releaseYear: number;
+    director?: string;
+    pointsAwarded: number;
+  } | null;
 }
 
-/**
- * Authoritative backend API for Mode A (Single Player) of Scene Freeze.
- * Ensures secret movie titles and aliases are NEVER sent to the client before submission.
- */
-export function createSceneFreezeSingleRouter(db: SceneFreezeDatabase) {
+const singleSessions = new Map<string, SinglePlayerSession>();
+
+function toPublicSingleState(s: SinglePlayerSession, db: SceneFreezeDatabase) {
+  const movie = s.currentMovieId ? db.getMovie(s.currentMovieId) : undefined;
+  return {
+    sessionId: s.sessionId,
+    playerName: s.playerName,
+    totalRounds: s.totalRounds,
+    roundDurationSeconds: s.roundDurationSeconds,
+    currentRound: s.currentRound,
+    score: s.score,
+    correctCount: s.correctCount,
+    stage: s.stage,
+    finished: s.stage === 'GAME_COMPLETED',
+    roundAnswered: s.roundAnswered,
+    roundDeadlineMs: s.roundDeadlineMs,
+    // Strictly omit movie title / aliases / releaseYear until round completes!
+    challenge: movie && s.stage !== 'GAME_COMPLETED'
+      ? {
+          challengeId: s.currentRoundToken || movie.id,
+          movieId: movie.id,
+          youtubeVideoId: movie.youtube_video_id,
+          timestampSeconds: s.selectedTimestampSeconds,
+          timestampHms: s.selectedTimestampHms,
+          videoDurationSeconds: s.videoDurationSeconds ?? movie.duration_seconds ?? null,
+        }
+      : null,
+    lastReveal: s.lastReveal,
+  };
+}
+
+export function createSceneFreezeSingleRouter(db: SceneFreezeDatabase): Router {
   const router = Router();
-  const sessions = new Map<string, SinglePlayerSession>();
 
-  function pickChallenge(session: SinglePlayerSession): SceneFreezeChallengeRecord | null {
-    const eligible = db.listChallenges({
-      difficulty: session.difficulty,
-      activeOnly: true,
-    });
-    if (eligible.length === 0) return null;
-
-    let unused = eligible.filter((c) => !session.usedChallengeIds.has(c.id));
-    if (unused.length === 0) {
-      // Only reuse after all eligible challenges in this session were exhausted
-      session.usedChallengeIds.clear();
-      unused = eligible;
-    }
-    const chosen = unused[Math.floor(Math.random() * unused.length)];
-    session.usedChallengeIds.add(chosen.id);
-    return chosen;
+  function pickNextMovie(session: SinglePlayerSession): boolean {
+    const chosen = db.getRandomActiveMovie(session.usedMovieIds);
+    if (!chosen) return false;
+    session.usedMovieIds.add(chosen.id);
+    session.currentMovieId = chosen.id;
+    session.currentRoundToken = `sf1_${crypto.randomBytes(5).toString('hex')}`;
+    session.videoDurationSeconds = chosen.duration_seconds ?? null;
+    session.selectedTimestampSeconds = null;
+    session.selectedTimestampHms = null;
+    session.roundAnswered = false;
+    session.roundDeadlineMs = null;
+    session.lastReveal = null;
+    session.stage = 'ENTERING_TIMESTAMP';
+    return true;
   }
 
-  function sanitizeChallenge(c: SceneFreezeChallengeRecord | null) {
-    if (!c) return null;
-    return {
-      challengeId: c.id,
-      youtubeVideoId: c.youtube_video_id,
-      timestampSeconds: c.timestamp_seconds,
-      difficulty: c.difficulty,
-      category: c.category ?? null,
-    };
-  }
-
-  // Cleanup stale single-player sessions (> 6 hours old)
-  function cleanupOldSessions() {
-    const cutoff = Date.now() - 6 * 60 * 60 * 1000;
-    for (const [id, s] of sessions.entries()) {
-      if (s.createdAtMs < cutoff) sessions.delete(id);
-    }
-  }
-
+  // Start a solo Scene Freeze match
   router.post('/start', (req, res) => {
-    cleanupOldSessions();
-    const difficulty: SceneFreezeDifficulty | 'mixed' = ['easy', 'medium', 'hard', 'mixed'].includes(
-      req.body?.difficulty
-    )
-      ? req.body.difficulty
-      : 'mixed';
-    const totalRounds = Math.max(1, Math.min(30, Number(req.body?.totalRounds) || 5));
-    const timerSeconds = Math.max(10, Math.min(120, Number(req.body?.timerSeconds) || 30));
+    const playerName = String(req.body?.playerName || 'Solo Cinephile').trim().slice(0, 24) || 'Solo Cinephile';
+    const totalRounds = Math.min(20, Math.max(1, Number(req.body?.totalRounds || 5)));
+    const roundDurationSeconds = Math.min(90, Math.max(15, Number(req.body?.roundDurationSeconds || 30)));
 
-    const eligible = db.listChallenges({ difficulty, activeOnly: true });
-    if (eligible.length === 0) {
-      res.status(400).json({
-        error: 'No active movie scenes found in the database. Add and verify YouTube challenges in Admin first.',
-      });
-      return;
-    }
-
-    const sessionId = `sf1-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const sessionId = `sf_solo_${crypto.randomBytes(6).toString('hex')}`;
     const session: SinglePlayerSession = {
       sessionId,
-      difficulty,
+      playerName,
       totalRounds,
+      roundDurationSeconds,
       currentRound: 1,
       score: 0,
-      timerSeconds,
-      usedChallengeIds: new Set<string>(),
-      currentChallenge: null,
+      correctCount: 0,
+      stage: 'ENTERING_TIMESTAMP',
+      usedMovieIds: new Set(),
+      currentMovieId: null,
+      currentRoundToken: null,
+      videoDurationSeconds: null,
+      selectedTimestampSeconds: null,
+      selectedTimestampHms: null,
       roundAnswered: false,
-      completed: false,
-      createdAtMs: Date.now(),
+      roundDeadlineMs: null,
+      lastReveal: null,
     };
 
-    session.currentChallenge = pickChallenge(session);
-    sessions.set(sessionId, session);
+    if (!pickNextMovie(session)) {
+      return res.status(400).json({ error: 'No active Malayalam movies are available in the Scene Freeze library.' });
+    }
 
-    res.json({
-      sessionId,
-      currentRound: session.currentRound,
-      totalRounds: session.totalRounds,
-      score: session.score,
-      timerSeconds: session.timerSeconds,
-      challenge: sanitizeChallenge(session.currentChallenge),
-      completed: false,
-    });
+    singleSessions.set(sessionId, session);
+    return res.json(toPublicSingleState(session, db));
   });
 
-  // Skip an unavailable / non-embeddable YouTube challenge cleanly without revealing its movie
+  // Update live YouTube video duration from player metadata
+  router.post('/metadata', (req, res) => {
+    const { sessionId, challengeId, durationSeconds } = req.body || {};
+    const session = singleSessions.get(String(sessionId || ''));
+    if (!session || session.stage === 'GAME_COMPLETED') {
+      return res.status(404).json({ error: 'Session not found.' });
+    }
+    if (challengeId !== session.currentRoundToken) {
+      return res.json(toPublicSingleState(session, db));
+    }
+
+    const dur = Math.floor(Number(durationSeconds));
+    if (Number.isFinite(dur) && dur > 0) {
+      session.videoDurationSeconds = dur;
+      if (session.currentMovieId) {
+        db.updateMovieDuration(session.currentMovieId, dur);
+      }
+    }
+    return res.json(toPublicSingleState(session, db));
+  });
+
+  // Validate and accept player-entered HH:MM:SS timestamp for the current round ONLY
+  router.post('/submit-timestamp', (req, res) => {
+    const { sessionId, challengeId, timestampHms } = req.body || {};
+    const session = singleSessions.get(String(sessionId || ''));
+    if (!session || session.stage !== 'ENTERING_TIMESTAMP') {
+      return res.status(400).json({ error: 'Not currently waiting for a timestamp.' });
+    }
+    if (challengeId !== session.currentRoundToken) {
+      return res.status(409).json({ error: 'Round token mismatch. Please refresh.' });
+    }
+
+    const parsed = parseTimestampHMS(String(timestampHms || ''));
+    if (parsed.seconds === null) {
+      return res.status(400).json({ error: parsed.error || 'Invalid HH:MM:SS timestamp.' });
+    }
+
+    const movie = session.currentMovieId ? db.getMovie(session.currentMovieId) : undefined;
+    const maxDur = session.videoDurationSeconds ?? movie?.duration_seconds ?? null;
+
+    if (!maxDur || maxDur <= 0) {
+      return res.status(400).json({ error: 'Still reading video duration. Please wait a second and try again.' });
+    }
+
+    if (parsed.seconds >= maxDur) {
+      return res.status(400).json({
+        error: `Timestamp exceeds the movie duration (${formatSecondsToHMS(maxDur)}). Please enter an earlier HH:MM:SS timestamp.`,
+      });
+    }
+
+    session.selectedTimestampSeconds = parsed.seconds;
+    session.selectedTimestampHms = formatSecondsToHMS(parsed.seconds);
+    session.stage = 'GUESSING';
+    session.roundDeadlineMs = Date.now() + session.roundDurationSeconds * 1000;
+
+    return res.json(toPublicSingleState(session, db));
+  });
+
+  // Skip an unavailable/restricted YouTube video cleanly
   router.post('/skip-unavailable', (req, res) => {
     const { sessionId, challengeId } = req.body || {};
-    const session = sessions.get(String(sessionId || ''));
-    if (!session || session.completed) {
-      res.status(404).json({ error: 'Active single-player session not found.' });
-      return;
+    const session = singleSessions.get(String(sessionId || ''));
+    if (!session || session.stage === 'GAME_COMPLETED') {
+      return res.status(404).json({ error: 'Session not found.' });
     }
-    if (!session.currentChallenge || session.currentChallenge.id !== challengeId) {
-      res.status(400).json({ error: 'Challenge mismatch.' });
-      return;
+    if (challengeId && session.currentRoundToken !== challengeId) {
+      return res.json(toPublicSingleState(session, db));
     }
 
-    const eligible = db.listChallenges({ difficulty: session.difficulty, activeOnly: true });
-    const alternatives = eligible.filter((c) => !session.usedChallengeIds.has(c.id));
-    if (alternatives.length === 0) {
-      session.completed = true;
-      session.currentChallenge = null;
-      res.json({
-        sessionId: session.sessionId,
-        currentRound: session.currentRound,
-        totalRounds: session.totalRounds,
-        score: session.score,
-        challenge: null,
-        completed: true,
-        notice: 'No remaining playable scenes available for this difficulty.',
-      });
-      return;
+    if (!pickNextMovie(session)) {
+      session.stage = 'GAME_COMPLETED';
+      session.currentMovieId = null;
+      return res.json({ ...toPublicSingleState(session, db), skippedNotice: 'No more eligible videos left.' });
     }
-
-    const replacement = alternatives[Math.floor(Math.random() * alternatives.length)];
-    session.usedChallengeIds.add(replacement.id);
-    session.currentChallenge = replacement;
-    session.roundAnswered = false;
-
-    res.json({
-      sessionId: session.sessionId,
-      currentRound: session.currentRound,
-      totalRounds: session.totalRounds,
-      score: session.score,
-      challenge: sanitizeChallenge(replacement),
-      completed: false,
+    return res.json({
+      ...toPublicSingleState(session, db),
+      skippedNotice: 'Skipped an unavailable YouTube video and loaded a fresh movie.',
     });
   });
 
+  // Submit answer or timeout for current solo round
   router.post('/submit', (req, res) => {
     const { sessionId, challengeId, guess, timedOut } = req.body || {};
-    const session = sessions.get(String(sessionId || ''));
-    if (!session || session.completed) {
-      res.status(404).json({ error: 'Active single-player session not found.' });
-      return;
+    const session = singleSessions.get(String(sessionId || ''));
+    if (!session || session.stage === 'GAME_COMPLETED') {
+      return res.status(404).json({ error: 'Session not found or already completed.' });
     }
-    if (!session.currentChallenge || session.currentChallenge.id !== challengeId) {
-      res.status(400).json({ error: 'Challenge ID mismatch.' });
-      return;
+    if (session.stage !== 'GUESSING' || session.roundAnswered) {
+      return res.status(400).json({ error: 'Round is not accepting answers right now.' });
     }
-    if (session.roundAnswered) {
-      res.status(409).json({ error: 'Submission already recorded for this challenge.' });
-      return;
+    if (challengeId !== session.currentRoundToken) {
+      return res.status(409).json({ error: 'Round mismatch — stale submission rejected.' });
     }
 
-    const movie = db.getMovieById(session.currentChallenge.movie_id);
-    if (!movie) {
-      res.status(500).json({ error: 'Movie record missing for challenge.' });
-      return;
-    }
+    const movie = session.currentMovieId ? db.getMovie(session.currentMovieId) : undefined;
+    if (!movie) return res.status(500).json({ error: 'Movie data unavailable.' });
+
+    const cleanGuess = typeof guess === 'string' ? guess.trim() : '';
+    const isTimeout = Boolean(timedOut) || (session.roundDeadlineMs !== null && Date.now() > session.roundDeadlineMs + 1500);
+    const isCorrect = !isTimeout && cleanGuess.length > 0 && validateSceneFreezeAnswer(cleanGuess, movie);
+    const pointsAwarded = isCorrect ? 1 : 0;
 
     session.roundAnswered = true;
-    const isCorrect = !timedOut && typeof guess === 'string' && validateSceneFreezeAnswer(guess, movie);
-    if (isCorrect) {
-      session.score += 1;
-    }
+    session.stage = 'SHOWING_RESULT';
+    session.score += pointsAwarded;
+    if (isCorrect) session.correctCount += 1;
 
-    res.json({
-      sessionId: session.sessionId,
-      challengeId: session.currentChallenge.id,
+    session.lastReveal = {
       isCorrect,
-      pointsAwarded: isCorrect ? 1 : 0,
-      score: session.score,
-      reveal: {
-        title: movie.title,
-        originalTitle: movie.original_title,
-        releaseYear: movie.release_year,
-        director: movie.director,
-      },
-    });
+      timedOut: isTimeout && !cleanGuess,
+      submittedGuess: cleanGuess || null,
+      title: movie.title,
+      originalTitle: movie.original_title,
+      releaseYear: movie.release_year,
+      director: movie.director,
+      pointsAwarded,
+    };
+
+    return res.json(toPublicSingleState(session, db));
   });
 
+  // Advance solo session to next turn
   router.post('/next', (req, res) => {
     const { sessionId } = req.body || {};
-    const session = sessions.get(String(sessionId || ''));
-    if (!session) {
-      res.status(404).json({ error: 'Single-player session not found.' });
-      return;
-    }
+    const session = singleSessions.get(String(sessionId || ''));
+    if (!session) return res.status(404).json({ error: 'Session not found.' });
 
-    if (session.currentRound >= session.totalRounds) {
-      session.completed = true;
-      session.currentChallenge = null;
-      res.json({
-        sessionId: session.sessionId,
-        currentRound: session.currentRound,
-        totalRounds: session.totalRounds,
-        score: session.score,
-        challenge: null,
-        completed: true,
-      });
-      return;
+    if (session.stage === 'GAME_COMPLETED' || session.currentRound >= session.totalRounds) {
+      session.stage = 'GAME_COMPLETED';
+      session.currentMovieId = null;
+      return res.json(toPublicSingleState(session, db));
     }
 
     session.currentRound += 1;
-    session.roundAnswered = false;
-    session.currentChallenge = pickChallenge(session);
+    if (!pickNextMovie(session)) {
+      session.stage = 'GAME_COMPLETED';
+      session.currentMovieId = null;
+    }
 
-    res.json({
-      sessionId: session.sessionId,
-      currentRound: session.currentRound,
-      totalRounds: session.totalRounds,
-      score: session.score,
-      challenge: sanitizeChallenge(session.currentChallenge),
-      completed: false,
-    });
+    return res.json(toPublicSingleState(session, db));
   });
 
   return router;

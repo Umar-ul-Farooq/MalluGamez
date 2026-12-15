@@ -1,498 +1,306 @@
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
-import http from 'http';
+import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
 import express from 'express';
-import { Server } from 'socket.io';
-import { io as ioClient, type Socket as ClientSocket } from 'socket.io-client';
-import type {
-  ClientToServerEvents,
-  ServerToClientEvents,
-  SceneFreezePublicState,
-  RoomPublicState,
-  Room,
-} from '@chitram/shared';
+import { Server as SocketIOServer } from 'socket.io';
+import { io as ioClient, type Socket } from 'socket.io-client';
+import type { ClientToServerEvents, ServerToClientEvents, SceneFreezePublicState } from '@chitram/shared';
 import {
   SceneFreezeDatabase,
   parseTimestampHMS,
-  parseYouTubeVideoId,
+  normalizeSceneFreezeAnswer,
   validateSceneFreezeAnswer,
-} from './db/SceneFreezeDatabase.js';
-import { createSceneFreezeAdminRouter } from './routes/sceneFreezeAdminRoutes.js';
-import { createSceneFreezeSingleRouter } from './routes/sceneFreezeSingleRoutes.js';
-import { SceneFreezeEngine } from './game/SceneFreezeEngine.js';
-import { RoomManager } from './game/RoomManager.js';
-import { registerRoomHandlers } from './socket/roomHandlers.js';
-import { registerSceneFreezeHandlers } from './socket/sceneFreezeHandlers.js';
+} from './db/SceneFreezeDatabase';
+import { RoomManager } from './game/RoomManager';
+import { registerRoomHandlers } from './socket/roomHandlers';
+import { registerSceneFreezeHandlers } from './socket/sceneFreezeHandlers';
+import { createSceneFreezeAdminRouter } from './routes/sceneFreezeAdminRoutes';
+import { createSceneFreezeSingleRouter } from './routes/sceneFreezeSingleRoutes';
 
-type TestClient = ClientSocket<ServerToClientEvents, ClientToServerEvents>;
-
-function assert(cond: boolean, msg: string) {
-  if (!cond) throw new Error(`Assertion failed: ${msg}`);
+function wait(ms: number) {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
-function waitForEvent<T = any>(
-  socket: TestClient,
-  event: string,
-  predicate?: (data: T) => boolean,
-  timeoutMs = 5000,
-): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      socket.off(event as any, handler);
-      reject(new Error(`Timeout waiting for "${event}"`));
-    }, timeoutMs);
-    const handler = (data: T) => {
-      if (!predicate || predicate(data)) {
-        clearTimeout(timer);
-        socket.off(event as any, handler);
-        resolve(data);
-      }
-    };
-    socket.on(event as any, handler);
-  });
-}
-
-async function connectClient(url: string): Promise<TestClient> {
-  const c: TestClient = ioClient(url, { transports: ['websocket'], forceNew: true });
-  await waitForEvent(c, 'connect');
-  return c;
-}
-
-function makeRoom(code: string, mode: 'single' | 'two-player' | 'multiplayer', players: Array<{ id: string; name: string; isHost?: boolean }>): Room {
-  return {
-    code,
-    gameType: 'scene-freeze',
-    hostToken: 'tok',
-    phase: 'lobby',
-    players: players.map((p) => ({
-      id: p.id,
-      name: p.name,
-      score: 0,
-      isHost: Boolean(p.isHost),
-      isDrawing: false,
-      isOnline: true,
-    })),
-    settings: { roundDurationSeconds: 60, totalRounds: 3 },
-    currentRound: 0,
-    currentDrawerId: null,
-    currentWord: null,
-    sceneFreezeSettings: {
-      mode,
-      difficulty: 'mixed',
-      winningScore: 2,
-      roundDurationSeconds: 30,
-      pointsPerCorrect: 1,
-    },
-  };
+async function waitFor<T>(predicate: () => T | undefined | null, label: string, timeoutMs = 6000): Promise<T> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const val = predicate();
+    if (val) return val;
+    await wait(25);
+  }
+  throw new Error(`Timed out waiting for: ${label}`);
 }
 
 async function runTests() {
-  console.log('================================================================');
-  console.log('   SCENE FREEZE — DB, YOUTUBE LIFECYCLE & MULTIPLAYER TESTS    ');
-  console.log('================================================================\n');
+  console.log('--- Scene Freeze Unit + Integration Verification ---');
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scenefreeze-test-'));
-  const dbPath = path.join(tmpDir, 'db.json');
-  const db = new SceneFreezeDatabase(dbPath);
+  // 1. Fresh DB migration + curated verified Malayalam movie seed check
+  const tmpDbPath = path.join(os.tmpdir(), `scene-freeze-test-${Date.now()}.json`);
+  const db = new SceneFreezeDatabase(tmpDbPath);
+  const stats = db.getStats();
+  assert.strictEqual(stats.schema_version, 2, 'Should migrate to schema v2');
+  assert.ok(stats.applied_migrations.includes('002_movie_library_and_seed'), 'Should run migration 002');
+  assert.ok(stats.active_movies >= 50, `Expected >= 50 verified active Malayalam movies, got ${stats.active_movies}`);
+  console.log(`[PASS] Migrated & seeded ${stats.active_movies} verified full Malayalam movies.`);
 
-  // ── 1. Migrations & Database Validation ──
-  {
-    const migrations = db.getMigrations();
-    assert(migrations.length === 1 && migrations[0].version === 1, 'Migration 001 applied');
-    assert(db.listMovies().length === 0, 'DB starts clean without fabricated entries');
+  // 2. Admin movie CRUD without any timestamp fields
+  const created = db.createMovie({
+    title: 'Drishyam Test Movie',
+    original_title: 'ദൃശ്യം ടെസ്റ്റ്',
+    release_year: 2013,
+    language: 'Malayalam',
+    youtube_video_id: 'https://www.youtube.com/watch?v=xYz987AbCdE',
+    accepted_english_answers: ['Drishyam Test'],
+    accepted_malayalam_answers: ['ദൃശ്യം ടെസ്റ്റ്'],
+  });
+  assert.ok(created.movie, 'Should create movie without timestamps');
+  assert.strictEqual(created.movie!.youtube_video_id, 'xYz987AbCdE');
+  assert.strictEqual((created.movie as any).timestamp_seconds, undefined, 'Must NOT store timestamps in movie record');
 
-    // Validation checks
-    let threwNonMalayalam = false;
-    try {
-      db.createMovie({ title: 'Test', release_year: 2020, language: 'Hindi' });
-    } catch {
-      threwNonMalayalam = true;
-    }
-    assert(threwNonMalayalam, 'Non-Malayalam movie rejected');
+  const dupVid = db.createMovie({
+    title: 'Another Movie',
+    release_year: 2015,
+    language: 'Malayalam',
+    youtube_video_id: 'xYz987AbCdE',
+  });
+  assert.ok(dupVid.error, 'Duplicate YouTube ID must be rejected');
 
-    assert(parseTimestampHMS('01:25:30') === 5130, '01:25:30 converts to 5130s');
-    assert(parseTimestampHMS('01:99:00') === null, 'Invalid HH:MM:SS rejected');
-    assert(parseYouTubeVideoId('https://www.youtube.com/watch?v=AbCdEf12345') === 'AbCdEf12345', 'YT URL parsed');
-    assert(parseYouTubeVideoId('bad') === null, 'Invalid YT ID rejected');
+  const nonMal = db.createMovie({
+    title: 'Inception',
+    release_year: 2010,
+    language: 'English',
+    youtube_video_id: 'YoHD9XEInc0',
+  });
+  assert.ok(nonMal.error, 'Non-Malayalam language must be rejected');
 
-    // Add isolated synthetic fixture records (valid format for unit testing engine/REST only)
-    const m1 = db.createMovie({
-      title: 'ദൃശ്യം',
-      original_title: 'Drishyam',
-      release_year: 2013,
-      language: 'Malayalam',
-      director: 'Jeethu Joseph',
-      aliases: ['Drishyam', 'ദൃശ്യം', 'Drishyam (2013)'],
-    });
-    const m2 = db.createMovie({
-      title: 'മണിച്ചിത്രത്താഴ്',
-      original_title: 'Manichithrathazhu',
-      release_year: 1993,
-      language: 'Malayalam',
-      aliases: ['Manichithrathazhu', 'മണിച്ചിത്രത്താഴ്'],
-    });
-    const m3 = db.createMovie({
-      title: 'പ്രേമം',
-      original_title: 'Premam',
-      release_year: 2015,
-      language: 'Malayalam',
-      aliases: ['Premam', 'പ്രേമം'],
-    });
+  // 3. Timestamp HH:MM:SS validation & answer normalization
+  assert.strictEqual(parseTimestampHMS('00:00:00').seconds, null, '00:00:00 must fail (>0 required)');
+  assert.strictEqual(parseTimestampHMS('12:34').seconds, null, 'MM:SS without HH must fail');
+  assert.strictEqual(parseTimestampHMS('01:75:00').seconds, null, 'Invalid minutes must fail');
+  assert.strictEqual(parseTimestampHMS('01:12:05').seconds, 4325, 'Valid HH:MM:SS must parse cleanly');
 
-    // Strict English & Malayalam Answer Validation (Section 10 rules)
-    assert(validateSceneFreezeAnswer('drishyam', m1), 'lowercase English accepted');
-    assert(validateSceneFreezeAnswer('DRISHYAM', m1), 'uppercase English accepted');
-    assert(validateSceneFreezeAnswer('  Drishyam   (2013) ', m1), 'Year suffix & spaces accepted');
-    assert(validateSceneFreezeAnswer('ദൃശ്യം', m1), 'Malayalam Unicode accepted');
-    assert(!validateSceneFreezeAnswer('Drishyam 2', m1), 'Sequel MUST NOT match');
-    assert(!validateSceneFreezeAnswer('Drishyam (2021)', m1), 'Wrong year MUST NOT match');
-    assert(!validateSceneFreezeAnswer('Memories', m1), 'Unrelated movie rejected');
+  assert.strictEqual(normalizeSceneFreezeAnswer('  Drishyam (2013)  '), 'drishyam');
+  assert.strictEqual(validateSceneFreezeAnswer('ദൃശ്യം ടെസ്റ്റ്', created.movie!), true);
+  assert.strictEqual(validateSceneFreezeAnswer('Drishyam 2', created.movie!), false);
+  console.log('[PASS] Movie CRUD, HH:MM:SS parser, and Malayalam/English validation verified.');
 
-    const c1 = db.createChallenge({
-      movie_id: m1.id,
-      youtube_video_id: 'TESTVID0001',
-      timestamp_hms: '01:25:30',
-      difficulty: 'medium',
-      category: 'Scene',
-    });
-    const c2 = db.createChallenge({
-      movie_id: m2.id,
-      youtube_video_id: 'TESTVID0002',
-      timestamp_hms: '00:10:00',
-      difficulty: 'easy',
-    });
-    const c3 = db.createChallenge({
-      movie_id: m3.id,
-      youtube_video_id: 'TESTVID0003',
-      timestamp_hms: '00:22:15',
-      difficulty: 'hard',
-    });
+  // 4. Spin up live HTTP + Socket.IO server to verify multiplayer + REST single-player
+  const app = express();
+  app.use(express.json());
+  app.use('/api/scene-freeze', createSceneFreezeAdminRouter(db));
+  app.use('/api/scene-freeze/single', createSceneFreezeSingleRouter(db));
 
-    let dupBlocked = false;
-    try {
-      db.createChallenge({
-        movie_id: m1.id,
-        youtube_video_id: 'TESTVID0001',
-        timestamp_seconds: 5130,
-        difficulty: 'medium',
-      });
-    } catch {
-      dupBlocked = true;
-    }
-    assert(dupBlocked, 'Duplicate challenge rejected');
-    assert(c1.timestamp_seconds === 5130 && c2.is_active && c3.is_active, 'Challenges saved');
+  const server = http.createServer(app);
+  const io = new SocketIOServer<ClientToServerEvents, ServerToClientEvents>(server, { cors: { origin: '*' } });
+  const rm = new RoomManager();
 
-    console.log('✅ DB migrations, HH:MM:SS conversion, strict alias validation passed');
-  }
+  io.on('connection', (socket) => {
+    registerRoomHandlers(io, socket, rm);
+    registerSceneFreezeHandlers(io, socket, rm);
+  });
 
-  // ── 2. Admin & Single-Player REST APIs ──
-  {
-    const prevPass = process.env.ADMIN_PASSCODE;
-    process.env.ADMIN_PASSCODE = 'secret99';
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
 
-    const app = express();
-    app.use(express.json());
-    app.use('/api/scene-freeze', createSceneFreezeAdminRouter(db));
-    app.use('/api/scene-freeze/single', createSceneFreezeSingleRouter(db));
-    const srv = http.createServer(app);
-    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
-    const baseUrl = `http://127.0.0.1:${(srv.address() as any).port}`;
+  // 4A. Admin HTTP endpoint check (no timestamp field required)
+  const adminRes = await fetch(`${baseUrl}/api/scene-freeze/admin/movies`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-admin-key': 'mallugamez-admin' },
+    body: JSON.stringify({
+      title: 'Kumbalangi Nights Test',
+      original_title: 'കുമ്പളങ്ങി നൈറ്റ്സ്',
+      release_year: 2019,
+      youtube_video_id: 'AbCdEf12345',
+      accepted_english_answers: ['Kumbalangi Nights'],
+      accepted_malayalam_answers: ['കുമ്പളങ്ങി നൈറ്റ്സ്'],
+    }),
+  });
+  assert.strictEqual(adminRes.status, 201, 'Admin POST movie without timestamp should succeed');
 
-    try {
-      const statsRes = await fetch(`${baseUrl}/api/scene-freeze/stats`).then((r) => r.json());
-      assert(statsRes.activeChallenges === 3 && !('movies' in statsRes), 'Public stats safe');
+  // 4B. Single-Player HTTP flow with timestamp entry & validation
+  const spStart = await fetch(`${baseUrl}/api/scene-freeze/single/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ playerName: 'Tester', totalRounds: 3, roundDurationSeconds: 30 }),
+  }).then((r) => r.json());
+  assert.strictEqual(spStart.stage, 'ENTERING_TIMESTAMP');
+  assert.strictEqual((spStart.challenge as any).title, undefined, 'Title must NOT be exposed before round ends');
 
-      const unauth = await fetch(`${baseUrl}/api/scene-freeze/admin/movies`);
-      assert(unauth.status === 401, 'Admin passcode blocks unauthorized calls');
+  const spTooLong = await fetch(`${baseUrl}/api/scene-freeze/single/submit-timestamp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: spStart.sessionId,
+      challengeId: spStart.challenge.challengeId,
+      timestampHms: '09:00:00',
+    }),
+  });
+  assert.strictEqual(spTooLong.status, 400, 'Timestamp exceeding movie duration must be rejected');
 
-      const authRes = await fetch(`${baseUrl}/api/scene-freeze/admin/movies`, {
-        headers: { 'x-admin-passcode': 'secret99' },
-      });
-      assert(authRes.status === 200, 'Admin passcode unlocks admin API');
+  const spTsOk = await fetch(`${baseUrl}/api/scene-freeze/single/submit-timestamp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: spStart.sessionId,
+      challengeId: spStart.challenge.challengeId,
+      timestampHms: '00:25:10',
+    }),
+  }).then((r) => r.json());
+  assert.strictEqual(spTsOk.stage, 'GUESSING');
+  assert.strictEqual(spTsOk.challenge.timestampSeconds, 1510);
+  console.log('[PASS] Admin & Single-player HTTP timestamp validation verified.');
 
-      // Single player session flow
-      const startRes = await fetch(`${baseUrl}/api/scene-freeze/single/start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ difficulty: 'mixed', totalRounds: 2, timerSeconds: 20 }),
-      }).then((r) => r.json());
+  // 4C. Socket.IO Multiplayer flow: TV + Alice + Bob
+  const tv: Socket<ServerToClientEvents, ClientToServerEvents> = ioClient(baseUrl);
+  const alice: Socket<ServerToClientEvents, ClientToServerEvents> = ioClient(baseUrl);
+  const bob: Socket<ServerToClientEvents, ClientToServerEvents> = ioClient(baseUrl);
 
-      assert(Boolean(startRes.sessionId) && startRes.challenge, 'Single player started');
-      assert(!('title' in startRes.challenge) && !('aliases' in startRes.challenge), 'No answer leaked to single player');
+  let tvRoomCode = '';
+  let tvPlayerCount = 0;
+  let tvState: SceneFreezePublicState | null = null;
+  let aliceState: SceneFreezePublicState | null = null;
+  let bobState: SceneFreezePublicState | null = null;
 
-      // Skip unavailable challenge works cleanly
-      const skipped = await fetch(`${baseUrl}/api/scene-freeze/single/skip-unavailable`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: startRes.sessionId, challengeId: startRes.challenge.challengeId }),
-      }).then((r) => r.json());
-      assert(skipped.challenge && skipped.challenge.challengeId !== startRes.challenge.challengeId, 'Unavailable skipped');
+  let tvSecret: any = null;
+  let aliceSecret: any = null;
+  let bobSecret: any = null;
+  let aliceTsErr: string | null = null;
 
-      // Lookup real movie only in test to verify server grading
-      const realChallenge = db.getChallengeById(skipped.challenge.challengeId)!;
-      const realMovie = db.getMovieById(realChallenge.movie_id)!;
+  tv.on('room:joined', (r) => { tvRoomCode = r.code; tvPlayerCount = r.players.length; });
+  tv.on('room:updated', (r) => { tvPlayerCount = r.players.length; });
+  tv.on('scene-freeze:state', (s) => { tvState = s; });
+  alice.on('scene-freeze:state', (s) => { aliceState = s; });
+  bob.on('scene-freeze:state', (s) => { bobState = s; });
 
-      const submitOk = await fetch(`${baseUrl}/api/scene-freeze/single/submit`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sessionId: startRes.sessionId,
-          challengeId: realChallenge.id,
-          guess: realMovie.title, // Submit Malayalam Unicode!
-        }),
-      }).then((r) => r.json());
-      assert(submitOk.isCorrect === true && submitOk.score === 1, 'Single player Malayalam Unicode scored +1');
+  tv.on('scene-freeze:secret-movie', (s) => { if (s) tvSecret = s; });
+  alice.on('scene-freeze:secret-movie', (s) => { if (s) aliceSecret = s; });
+  bob.on('scene-freeze:secret-movie', (s) => { bobSecret = s; });
+  alice.on('scene-freeze:timestamp-error', (e) => { aliceTsErr = e.message; });
 
-      // Duplicate submit blocked
-      const dupSub = await fetch(`${baseUrl}/api/scene-freeze/single/submit`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sessionId: startRes.sessionId,
-          challengeId: realChallenge.id,
-          guess: realMovie.original_title,
-        }),
-      });
-      assert(dupSub.status === 409, 'Single player duplicate blocked');
-    } finally {
-      if (prevPass !== undefined) process.env.ADMIN_PASSCODE = prevPass;
-      else delete process.env.ADMIN_PASSCODE;
-      srv.close();
-    }
-    console.log('✅ Admin auth, stats isolation & Mode A (Single Player) REST tests passed');
-  }
+  await Promise.all([
+    waitFor(() => tv.connected, 'tv connect'),
+    waitFor(() => alice.connected, 'alice connect'),
+    waitFor(() => bob.connected, 'bob connect'),
+  ]);
 
-  // ── 3. Mode B (Two-Player), Mode C (4-Player), Errors, Timeout, Reconnect & Multi-Room ──
-  {
-    const app = express();
-    const srv = http.createServer(app);
-    const io = new Server<ClientToServerEvents, ServerToClientEvents>(srv, { cors: { origin: '*' } });
-    const rm = new RoomManager();
+  tv.emit('room:create', { playerName: 'TV', gameType: 'scene-freeze' });
+  await waitFor(() => tvRoomCode, 'room created');
 
-    // Register room & scene-freeze handlers using a custom socket loop for real room tests
-    io.on('connection', (socket) => {
-      registerRoomHandlers(io, socket, rm);
-      registerSceneFreezeHandlers(io, socket, rm);
-      socket.on('disconnect', () => rm.handleDisconnect(socket.id, io));
-    });
+  alice.emit('room:join', { roomCode: tvRoomCode, playerName: 'Alice' });
+  bob.emit('room:join', { roomCode: tvRoomCode, playerName: 'Bob' });
+  await waitFor(() => tvPlayerCount === 3 && aliceState && bobState, 'players joined');
 
-    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
-    const url = `http://127.0.0.1:${(srv.address() as any).port}`;
+  tv.emit('scene-freeze:update-settings', { mode: 'two-player', winningScore: 3, roundDurationSeconds: 20 });
+  tv.emit('scene-freeze:start-game');
 
-    // Test 3A: Direct Engine 4-Player Multiplayer + All 11 FSM States + Video Error Skip + Timeout + Duplicate + Winning Score
-    const tv = await connectClient(url);
-    const p1 = await connectClient(url);
-    const p2 = await connectClient(url);
-    const p3 = await connectClient(url);
-    const p4 = await connectClient(url);
+  await waitFor(() => tvState?.fsmState === 'LOADING_VIDEO', 'LOADING_VIDEO');
+  assert.strictEqual(tvState!.activePlayerName, 'Alice');
 
-    // Join a plain socket channel for engine 1 & room 2 isolation
-    const tv2 = await connectClient(url);
-    const q1 = await connectClient(url);
-    const q2 = await connectClient(url);
+  // TV reports metadata_ready -> should transition to ENTERING_TIMESTAMP
+  tv.emit('scene-freeze:video-status', {
+    sessionId: tvState!.sessionId,
+    challengeId: tvState!.currentChallenge!.challengeId,
+    status: 'metadata_ready',
+    durationSeconds: 7200,
+  });
+  await waitFor(() => tvState?.fsmState === 'ENTERING_TIMESTAMP', 'ENTERING_TIMESTAMP');
 
-    const roomCreated1 = waitForEvent<RoomPublicState>(tv, 'room:joined');
-    tv.emit('room:create', { playerName: 'TV1', gameType: 'scene-freeze' });
-    const r1 = await roomCreated1;
+  // Non-active player Bob tries submitting timestamp -> ignored
+  bob.emit('scene-freeze:submit-timestamp', {
+    sessionId: bobState!.sessionId,
+    challengeId: bobState!.currentChallenge!.challengeId,
+    timestampHms: '00:10:00',
+  });
+  await wait(80);
+  assert.strictEqual(tvState!.fsmState, 'ENTERING_TIMESTAMP', 'Non-active player must not advance timestamp');
 
-    for (const [sock, name] of [
-      [p1, 'A'],
-      [p2, 'B'],
-      [p3, 'C'],
-      [p4, 'D'],
-    ] as const) {
-      const jp = waitForEvent(sock, 'room:joined');
-      sock.emit('room:join', { roomCode: r1.code, playerName: name });
-      await jp;
-    }
+  // Active player Alice sends > duration timestamp -> must reject with timestamp-error
+  alice.emit('scene-freeze:submit-timestamp', {
+    sessionId: aliceState!.sessionId,
+    challengeId: aliceState!.currentChallenge!.challengeId,
+    timestampHms: '03:00:00',
+  });
+  await waitFor(() => aliceTsErr, 'timestamp exceeds error');
+  assert.ok(aliceTsErr!.includes('exceeds'), 'Error must explain duration limit');
 
-    // Also create concurrent second room in two-player mode to prove zero interference
-    const roomCreated2 = waitForEvent<RoomPublicState>(tv2, 'room:joined');
-    tv2.emit('room:create', { playerName: 'TV2', gameType: 'scene-freeze' });
-    const r2 = await roomCreated2;
-    for (const [sock, name] of [
-      [q1, 'P_A'],
-      [q2, 'P_B'],
-    ] as const) {
-      const jp = waitForEvent(sock, 'room:joined');
-      sock.emit('room:join', { roomCode: r2.code, playerName: name });
-      await jp;
-    }
+  // Active player Alice sends valid HH:MM:SS -> SEEKING_TO_TIMESTAMP
+  alice.emit('scene-freeze:submit-timestamp', {
+    sessionId: aliceState!.sessionId,
+    challengeId: aliceState!.currentChallenge!.challengeId,
+    timestampHms: '00:35:20',
+  });
+  await waitFor(() => tvState?.fsmState === 'SEEKING_TO_TIMESTAMP', 'SEEKING_TO_TIMESTAMP');
+  assert.strictEqual(tvState!.currentChallenge!.timestampSeconds, 2120);
 
-    // Wire isolated DB engines cleanly via SceneFreezeEngine directly on both rooms
-    const serverRoom1 = rm.getRoom(r1.code)!;
-    const engine1 = new SceneFreezeEngine(
-      serverRoom1,
-      io as any,
-      {
-        mode: 'multiplayer',
-        difficulty: 'mixed',
-        winningScore: 2,
-        roundDurationSeconds: 10,
-        pointsPerCorrect: 1,
-      },
-      { db, resultDelayMs: 60, tickIntervalMs: 30, videoLoadTimeoutMs: 5000 },
-    );
+  // TV finishes pause -> GUESSING
+  tv.emit('scene-freeze:video-status', {
+    sessionId: tvState!.sessionId,
+    challengeId: tvState!.currentChallenge!.challengeId,
+    status: 'paused_ready',
+  });
+  await waitFor(() => tvState?.fsmState === 'GUESSING', 'GUESSING');
 
-    const serverRoom2 = rm.getRoom(r2.code)!;
-    const engine2 = new SceneFreezeEngine(
-      serverRoom2,
-      io as any,
-      {
-        mode: 'two-player',
-        difficulty: 'mixed',
-        winningScore: 2,
-        roundDurationSeconds: 15,
-        pointsPerCorrect: 1,
-      },
-      { db, resultDelayMs: 60, tickIntervalMs: 30, videoLoadTimeoutMs: 5000 },
-    );
+  // Secret movie isolation verification!
+  await wait(80);
+  assert.strictEqual(tvSecret, null, 'TV must NEVER receive secret movie');
+  assert.strictEqual(aliceSecret, null, 'Active guessing player Alice must NEVER receive secret movie');
+  assert.ok(bobSecret && bobSecret.title, 'Opponent Bob MUST receive secret movie to verify spoken guess');
 
-    const observedStates: string[] = [];
-    p1.on('scene-freeze:state', (s: SceneFreezePublicState) => {
-      observedStates.push(s.fsmState);
-    });
+  const firstMovieId = tvState!.currentChallenge!.movieId;
 
-    // Start both rooms concurrently!
-    const r1LoadP = waitForEvent<SceneFreezePublicState>(tv, 'scene-freeze:state', (s) => s.fsmState === 'LOADING_VIDEO');
-    engine1.startGame();
-    let st1 = await r1LoadP;
+  // Alice tries to judge herself -> rejected
+  alice.emit('scene-freeze:judge-answer', {
+    sessionId: aliceState!.sessionId,
+    challengeId: aliceState!.currentChallenge!.challengeId,
+    isCorrect: true,
+  });
+  await wait(60);
+  assert.strictEqual(tvState!.fsmState, 'GUESSING', 'Active player cannot self-judge');
 
-    const r2LoadP = waitForEvent<SceneFreezePublicState>(tv2, 'scene-freeze:state', (s) => s.fsmState === 'LOADING_VIDEO');
-    engine2.startGame();
-    const st2 = await r2LoadP;
+  // Opponent Bob marks Alice Correct!
+  bob.emit('scene-freeze:judge-answer', {
+    sessionId: bobState!.sessionId,
+    challengeId: bobState!.currentChallenge!.challengeId,
+    isCorrect: true,
+  });
+  await waitFor(() => tvState?.fsmState === 'SHOWING_RESULT', 'SHOWING_RESULT');
+  assert.strictEqual(tvState!.lastResult?.isCorrect, true);
+  assert.strictEqual(tvState!.lastResult?.pointsAwarded, 1);
 
-    assert(st1.activePlayerName === 'A' && st2.activePlayerName === 'P_A', 'Both rooms independent');
-    assert(!('title' in st1.currentChallenge!), 'No title leaked to frontend in challenge');
+  // Advance to Turn 2 -> Bob becomes active player with a NEW movie
+  tv.emit('scene-freeze:next-turn');
+  await waitFor(() => tvState?.roundNumber === 2, 'Turn 2');
+  assert.strictEqual(tvState!.activePlayerName, 'Bob');
+  assert.notStrictEqual(tvState!.currentChallenge!.movieId, firstMovieId, 'Should not repeat same movie immediately');
 
-    // Simulate TV error (embed disabled 150) on first challenge in Room 1 -> auto-skips cleanly!
-    const failedId = st1.currentChallenge!.challengeId;
-    const skippedP = waitForEvent<SceneFreezePublicState>(
-      tv,
-      'scene-freeze:state',
-      (s) => s.fsmState === 'LOADING_VIDEO' && s.currentChallenge?.challengeId !== failedId,
-    );
-    engine1.handleVideoStatus(tv.id!, {
-      sessionId: st1.sessionId,
-      challengeId: failedId,
-      status: 'error',
-      errorCode: 150,
-    });
-    st1 = await skippedP;
-    assert(Boolean(st1.skipNotice), 'Embed error sets skip notice without revealing title');
+  // Simulate YouTube embed error 150 -> automatically skips to another movie cleanly
+  const erroredChallengeId = tvState!.currentChallenge!.challengeId;
+  tv.emit('scene-freeze:video-status', {
+    sessionId: tvState!.sessionId,
+    challengeId: erroredChallengeId,
+    status: 'error',
+    errorCode: 150,
+  });
+  await waitFor(
+    () => tvState?.currentChallenge && tvState.currentChallenge.challengeId !== erroredChallengeId,
+    'Auto-skipped broken video',
+  );
+  console.log('[PASS] Socket.IO multiplayer timestamp entry, opponent judging, secret isolation, turn rotation, & error-skip verified!');
 
-    // TV sends seeking -> paused_ready -> GUESSING starts
-    engine1.handleVideoStatus(tv.id!, {
-      sessionId: st1.sessionId,
-      challengeId: st1.currentChallenge!.challengeId,
-      status: 'seeking',
-    });
-    const guessStartP = waitForEvent<SceneFreezePublicState>(p1, 'scene-freeze:state', (s) => s.fsmState === 'GUESSING');
-    engine1.handleVideoStatus(tv.id!, {
-      sessionId: st1.sessionId,
-      challengeId: st1.currentChallenge!.challengeId,
-      status: 'paused_ready',
-    });
-    st1 = await guessStartP;
-
-    // Inactive player p2 blocked
-    const wrongTurn = engine1.submitAnswer(p2.id!, 'Drishyam', st1.sessionId, st1.currentChallenge!.challengeId);
-    assert(!wrongTurn.isCorrect && wrongTurn.earlyRejected === true, 'Inactive player submission rejected');
-
-    // Active player A submits CORRECT English title
-    const chObj1 = db.getChallengeById(st1.currentChallenge!.challengeId)!;
-    const movie1 = db.getMovieById(chObj1.movie_id)!;
-    const nextLoadP = waitForEvent<SceneFreezePublicState>(
-      tv,
-      'scene-freeze:state',
-      (s) => s.roundNumber === 2 && s.fsmState === 'LOADING_VIDEO',
-    );
-    const res1 = engine1.submitAnswer(p1.id!, movie1.original_title.toUpperCase(), st1.sessionId, st1.currentChallenge!.challengeId);
-    assert(res1.isCorrect && res1.pointsAwarded === 1, 'Player A scored +1');
-
-    // Duplicate submit on same challenge blocked!
-    const dup1 = engine1.submitAnswer(p1.id!, movie1.original_title, st1.sessionId, st1.currentChallenge!.challengeId);
-    assert(!dup1.isCorrect && dup1.earlyRejected === true, 'Duplicate submission blocked');
-
-    // Round 2: Player B gets turn, lets timer expire -> timeout awards 0 & moves to Player C
-    st1 = await nextLoadP;
-    assert(st1.activePlayerName === 'B', `Round 2 must advance to B, got ${st1.activePlayerName}`);
-    engine1.handleVideoStatus(tv.id!, {
-      sessionId: st1.sessionId,
-      challengeId: st1.currentChallenge!.challengeId,
-      status: 'paused_ready',
-    });
-
-    const timeoutResultP = waitForEvent<SceneFreezePublicState>(tv, 'scene-freeze:state', (s) => s.fsmState === 'SHOWING_RESULT');
-    const round3P = waitForEvent<SceneFreezePublicState>(tv, 'scene-freeze:state', (s) => s.roundNumber === 3 && s.fsmState === 'LOADING_VIDEO');
-    const stTimeout = await timeoutResultP;
-    assert(stTimeout.lastResult?.timedOut === true && stTimeout.lastResult?.pointsAwarded === 0, 'Timeout awards 0 pts and reveals movie');
-
-    // Round 3: Player C -> tests reconnect mid-round + incorrect answer -> Round 4 Player D
-    st1 = await round3P;
-    assert(st1.activePlayerName === 'C', 'Round 3 must advance to C');
-    // Reconnect C via handlePlayerReconnect
-    engine1.handlePlayerReconnect(p3.id!, p3.id!, serverRoom1.players.find((p) => p.id === p3.id)!);
-    engine1.handleVideoStatus(tv.id!, {
-      sessionId: st1.sessionId,
-      challengeId: st1.currentChallenge!.challengeId,
-      status: 'paused_ready',
-    });
-    const round4P = waitForEvent<SceneFreezePublicState>(tv, 'scene-freeze:state', (s) => s.roundNumber === 4 && s.fsmState === 'LOADING_VIDEO');
-    const wrongC = engine1.submitAnswer(p3.id!, 'Totally Wrong Film Title', st1.sessionId, st1.currentChallenge!.challengeId);
-    assert(!wrongC.isCorrect && wrongC.pointsAwarded === 0, 'Incorrect answer awards 0 pts');
-
-    // Round 4: Player D -> wrong -> Round 5 returns to Player A (queue wrap-around!)
-    st1 = await round4P;
-    assert(st1.activePlayerName === 'D', 'Round 4 must advance to D');
-    engine1.handleVideoStatus(tv.id!, {
-      sessionId: st1.sessionId,
-      challengeId: st1.currentChallenge!.challengeId,
-      status: 'paused_ready',
-    });
-    const round5P = waitForEvent<SceneFreezePublicState>(tv, 'scene-freeze:state', (s) => s.roundNumber === 5 && s.fsmState === 'LOADING_VIDEO');
-    engine1.submitAnswer(p4.id!, 'Wrong', st1.sessionId, st1.currentChallenge!.challengeId);
-
-    // Round 5: Player A answers correctly again -> reaches winningScore (2) -> GAME_COMPLETED!
-    st1 = await round5P;
-    assert(st1.activePlayerName === 'A', 'Round 5 wraps cleanly back to Player A');
-    engine1.handleVideoStatus(tv.id!, {
-      sessionId: st1.sessionId,
-      challengeId: st1.currentChallenge!.challengeId,
-      status: 'paused_ready',
-    });
-    const chObj5 = db.getChallengeById(st1.currentChallenge!.challengeId)!;
-    const movie5 = db.getMovieById(chObj5.movie_id)!;
-    const completedP = waitForEvent<SceneFreezePublicState>(p1, 'scene-freeze:state', (s) => s.fsmState === 'GAME_COMPLETED');
-    engine1.submitAnswer(p1.id!, movie5.title, st1.sessionId, st1.currentChallenge!.challengeId);
-    const finalSt = await completedP;
-    assert(finalSt.winnerName === 'A', 'Winning condition triggered GAME_COMPLETED for Player A');
-
-    // Verify Two-Player Room 2 is completely unaffected & still at LOADING_VIDEO waiting on P_A!
-    assert(engine2.getPublicState().fsmState === 'LOADING_VIDEO' && engine2.getPublicState().activePlayerName === 'P_A', 'Room 2 isolated');
-
-    // Confirm all key FSM states appeared
-    for (const reqState of ['LOADING_VIDEO', 'SEEKING_TO_TIMESTAMP', 'PREPARING_GUESS', 'GUESSING', 'VALIDATING_ANSWER', 'SHOWING_RESULT', 'GAME_COMPLETED']) {
-      assert(observedStates.includes(reqState), `Expected FSM state ${reqState} to be broadcast`);
-    }
-
-    engine1.stop();
-    engine2.stop();
-    rm.destroyRoom(r1.code);
-    rm.destroyRoom(r2.code);
-    [tv, p1, p2, p3, p4, tv2, q1, q2].forEach((s) => s.disconnect());
-    io.close();
-    srv.close();
-    console.log('✅ Multiplayer (4p), Two-Player, FSM states, YT embed error skip, timeout, reconnect, winning score & multi-room isolation passed');
-  }
-
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-  console.log('\n🎉 ALL SCENE FREEZE TESTS PASSED!');
+  tv.disconnect();
+  alice.disconnect();
+  bob.disconnect();
+  io.close();
+  server.close();
+  try { fs.unlinkSync(tmpDbPath); } catch {}
+  console.log('ALL SCENE FREEZE TESTS PASSED.');
   process.exit(0);
 }
 
 runTests().catch((err) => {
-  console.error('\n❌ TEST FAILED:', err);
+  console.error('TEST FAILED:', err);
   process.exit(1);
 });

@@ -52,6 +52,7 @@ function toPublicSingleState(s: SinglePlayerSession, db: SceneFreezeDatabase) {
     finished: s.stage === 'GAME_COMPLETED',
     roundAnswered: s.roundAnswered,
     roundDeadlineMs: s.roundDeadlineMs,
+    serverNowMs: Date.now(),
     // Strictly omit movie title / aliases / releaseYear until round completes!
     challenge: movie && s.stage !== 'GAME_COMPLETED'
       ? {
@@ -174,8 +175,23 @@ export function createSceneFreezeSingleRouter(db: SceneFreezeDatabase): Router {
     session.selectedTimestampSeconds = parsed.seconds;
     session.selectedTimestampHms = formatSecondsToHMS(parsed.seconds);
     session.stage = 'GUESSING';
-    session.roundDeadlineMs = Date.now() + session.roundDurationSeconds * 1000;
+    // Give buffer while TV seeks; refreshed cleanly when /frame-ready fires
+    session.roundDeadlineMs = Date.now() + (session.roundDurationSeconds + 10) * 1000;
 
+    return res.json(toPublicSingleState(session, db));
+  });
+
+  // Start exact round countdown once paused frame is visible
+  router.post('/frame-ready', (req, res) => {
+    const { sessionId, challengeId } = req.body || {};
+    const session = singleSessions.get(String(sessionId || ''));
+    if (!session || session.stage !== 'GUESSING' || session.roundAnswered) {
+      return res.status(400).json({ error: 'Round not ready.' });
+    }
+    if (challengeId !== session.currentRoundToken) {
+      return res.status(409).json({ error: 'Round mismatch.' });
+    }
+    session.roundDeadlineMs = Date.now() + session.roundDurationSeconds * 1000;
     return res.json(toPublicSingleState(session, db));
   });
 

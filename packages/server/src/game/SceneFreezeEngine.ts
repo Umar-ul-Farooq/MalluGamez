@@ -809,6 +809,7 @@ export class SceneFreezeEngine {
         : null,
       hasAnsweredCurrentChallenge: this.roundAnswered,
       timerDeadlineMs: this.timerDeadlineMs,
+      serverNowMs: Date.now(),
       lastResult: revealData,
       winnerId: this.winnerId,
       winnerName: this.winnerName,

@@ -14,6 +14,7 @@ interface SoloState {
   finished: boolean;
   roundAnswered: boolean;
   roundDeadlineMs: number | null;
+  serverNowMs?: number;
   challenge: {
     challengeId: string;
     movieId: string;
@@ -67,8 +68,13 @@ export default function SceneFreezeSinglePlayerScreen() {
       return;
     }
 
+    const remMs = solo.serverNowMs
+      ? Math.max(0, solo.roundDeadlineMs - solo.serverNowMs)
+      : solo.roundDurationSeconds * 1000;
+    const localDeadline = Date.now() + remMs;
+
     const tick = () => {
-      const rem = Math.max(0, Math.ceil((solo.roundDeadlineMs! - Date.now()) / 1000));
+      const rem = Math.max(0, Math.ceil((localDeadline - Date.now()) / 1000));
       setCountdown(rem);
       if (rem <= 0 && !solo.roundAnswered && !busy) {
         submitTimeout();
@@ -366,7 +372,20 @@ export default function SceneFreezeSinglePlayerScreen() {
               if (status === 'metadata_ready' && meta?.durationSeconds) {
                 reportMetadata(meta.durationSeconds);
               } else if (status === 'paused_ready') {
-                setFrameReady(true);
+                fetch('/api/scene-freeze/single/frame-ready', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    sessionId: solo.sessionId,
+                    challengeId: solo.challenge!.challengeId,
+                  }),
+                })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((data) => {
+                    if (data) setSolo(data);
+                    setFrameReady(true);
+                  })
+                  .catch(() => setFrameReady(true));
               }
             }}
             onEmbedError={() => skipUnavailable()}

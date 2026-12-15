@@ -32,8 +32,13 @@ export default function SceneFreezeTVScreen({ hostIP }: Props) {
       return;
     }
 
+    const remMs = sfState.serverNowMs
+      ? Math.max(0, sfState.timerDeadlineMs - sfState.serverNowMs)
+      : Math.max(0, sfState.timerDeadlineMs - Date.now());
+    const localDeadline = Date.now() + remMs;
+
     const tick = () => {
-      const rem = Math.max(0, Math.ceil((sfState.timerDeadlineMs! - Date.now()) / 1000));
+      const rem = Math.max(0, Math.ceil((localDeadline - Date.now()) / 1000));
       setCountdown(rem);
     };
     tick();

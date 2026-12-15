@@ -75,8 +75,13 @@ export default function SceneFreezeMobileScreen() {
       return;
     }
 
+    const remMs = sfState.serverNowMs
+      ? Math.max(0, sfState.timerDeadlineMs - sfState.serverNowMs)
+      : Math.max(0, sfState.timerDeadlineMs - Date.now());
+    const localDeadline = Date.now() + remMs;
+
     const tick = () => {
-      setCountdown(Math.max(0, Math.ceil((sfState.timerDeadlineMs! - Date.now()) / 1000)));
+      setCountdown(Math.max(0, Math.ceil((localDeadline - Date.now()) / 1000)));
     };
     tick();
     timerRef.current = setInterval(tick, 250);

@@ -543,6 +543,7 @@ export interface SceneFreezePublicState {
   currentChallenge: SceneFreezePublicChallenge | null;
   hasAnsweredCurrentChallenge: boolean;
   timerDeadlineMs: number | null;
+  serverNowMs?: number;
   lastResult: SceneFreezeRevealResult | null;
   winnerId: string | null;
   winnerName: string | null;

@@ -244,6 +244,13 @@ export default function YouTubeFramePlayer({
               if (destroyed) return;
               readyRef.current = true;
               try {
+                if (!previewMode) {
+                  const iframe = event.target.getIframe?.();
+                  if (iframe) {
+                    iframe.setAttribute('title', 'Scene Freeze Video Frame');
+                    iframe.setAttribute('aria-label', 'Scene Freeze Video Frame');
+                  }
+                }
                 event.target.mute();
                 event.target.cueVideoById({ videoId, startSeconds: targetTimestampRef.current ?? 1 });
               } catch {
@@ -264,6 +271,17 @@ export default function YouTubeFramePlayer({
             onStateChange: (event: any) => {
               if (destroyed) return;
               const targetPlayer = event.target;
+              if (!previewMode) {
+                try {
+                  const iframe = targetPlayer.getIframe?.();
+                  if (iframe && iframe.getAttribute('title') !== 'Scene Freeze Video Frame') {
+                    iframe.setAttribute('title', 'Scene Freeze Video Frame');
+                    iframe.setAttribute('aria-label', 'Scene Freeze Video Frame');
+                  }
+                } catch {
+                  // ignore
+                }
+              }
               if (!metadataSentRef.current && (event.data === 5 || event.data === 1 || event.data === 2)) {
                 finishMetadata(targetPlayer);
               }

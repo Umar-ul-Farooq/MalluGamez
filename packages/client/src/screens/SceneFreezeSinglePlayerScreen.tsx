@@ -382,6 +382,8 @@ export default function SceneFreezeSinglePlayerScreen() {
             timestampSeconds={solo.challenge.timestampSeconds}
             challengeKey={`${solo.sessionId}_${solo.challenge.challengeId}`}
             guessMaskEnabled={solo.stage !== 'SHOWING_RESULT'}
+            waitingTitle={`Preparing scene at ${solo.challenge.timestampHms || ''}…`}
+            waitingSubtitle="YouTube frame loads invisibly (opacity: 0) until paused cleanly at your timestamp."
             onStatusChange={(status, meta) => {
               if (status === 'metadata_ready' && meta?.durationSeconds) {
                 reportMetadata(meta.durationSeconds);

@@ -43,7 +43,8 @@ export interface YouTubeFramePlayerProps {
   challengeKey: string; // unique per turn / preview load
   guessMaskEnabled?: boolean;
   previewMode?: boolean;
-  waitingTimestampLabel?: string;
+  waitingTitle?: string;
+  waitingSubtitle?: string;
   onStatusChange?: (
     status: 'loading' | 'metadata_ready' | 'seeking' | 'paused_ready',
     meta?: { durationSeconds?: number },
@@ -58,7 +59,8 @@ export default function YouTubeFramePlayer({
   challengeKey,
   guessMaskEnabled = true,
   previewMode = false,
-  waitingTimestampLabel,
+  waitingTitle = 'Preparing the mystery scene…',
+  waitingSubtitle = 'MalluGamez • Guess the Movie — loading & locking frame silently',
   onStatusChange,
   onEmbedError,
   onVideoMetadata,
@@ -70,7 +72,9 @@ export default function YouTubeFramePlayer({
   const targetTimestampRef = useRef<number | null>(timestampSeconds);
   const seekSettledRef = useRef(false);
 
-  const [phaseLabel, setPhaseLabel] = useState<'loading' | 'awaiting_timestamp' | 'seeking' | 'ready' | 'error'>('loading');
+  // Strictly controls container opacity (0 until actual paused video frame is verified!)
+  const [frameRevealed, setFrameRevealed] = useState(false);
+  const [phaseLabel, setPhaseLabel] = useState<'loading' | 'seeking' | 'pausing' | 'ready' | 'error'>('loading');
 
   targetTimestampRef.current = timestampSeconds;
 
@@ -90,17 +94,24 @@ export default function YouTubeFramePlayer({
     seekCleanupRef.current?.();
     let cancelled = false;
     let seekAttempts = 0;
+    let playedAtTargetOnce = false;
+    let pauseIssued = false;
     let checkTimer: ReturnType<typeof setTimeout> | null = null;
 
+    setFrameRevealed(false);
     setPhaseLabel('seeking');
     statusCbRef.current?.('seeking');
 
     try {
       player.mute();
-      player.seekTo(targetSeconds, true);
-      player.playVideo();
+      player.loadVideoById({ videoId, startSeconds: targetSeconds });
     } catch {
-      // retry via poll
+      try {
+        player.seekTo(targetSeconds, true);
+        player.playVideo();
+      } catch {
+        // retry in poll
+      }
     }
 
     const pollSeek = () => {
@@ -110,52 +121,67 @@ export default function YouTubeFramePlayer({
         const current = Number(player.getCurrentTime?.() ?? 0);
         const dur = Number(player.getDuration?.() ?? 0);
 
-        if (st === 1) {
-          if (Math.abs(current - targetSeconds) > 6 && seekAttempts < 3) {
-            seekAttempts += 1;
-            player.seekTo(targetSeconds, true);
-            checkTimer = setTimeout(pollSeek, 300);
+        if (!pauseIssued) {
+          // Step A: Must reach PLAYING (1) near targetSeconds so YouTube decodes an actual frame & clears thumbnail
+          if (st === 1) {
+            if (Math.abs(current - targetSeconds) > 8 && seekAttempts < 4) {
+              seekAttempts += 1;
+              player.seekTo(targetSeconds, true);
+              checkTimer = setTimeout(pollSeek, 300);
+              return;
+            }
+            if (!playedAtTargetOnce) {
+              playedAtTargetOnce = true;
+              // Allow 350ms of muted playback so actual video keyframe renders and loading spinner vanishes
+              checkTimer = setTimeout(pollSeek, 350);
+              return;
+            }
+            // Step B: Issue pause and wait for PAUSED (2) confirmation BEFORE revealing!
+            pauseIssued = true;
+            setPhaseLabel('pausing');
+            player.mute();
+            player.pauseVideo();
+            checkTimer = setTimeout(pollSeek, 150);
             return;
           }
-          // Freeze right on decoded frame!
-          checkTimer = setTimeout(() => {
-            if (cancelled || seekSettledRef.current) return;
-            try {
-              player.mute();
-              player.pauseVideo();
-              const landed = Number(player.getCurrentTime?.() ?? targetSeconds);
-              const vData = player.getVideoData?.();
-              seekSettledRef.current = true;
-              setPhaseLabel('ready');
-              metaCbRef.current?.({
-                title: typeof vData?.title === 'string' ? vData.title : undefined,
-                landedSeconds: landed,
-                durationSeconds: dur > 0 ? Math.round(dur) : undefined,
-              });
-              statusCbRef.current?.('paused_ready', {
-                durationSeconds: dur > 0 ? Math.round(dur) : undefined,
-              });
-            } catch {
-              // ignore
-            }
-          }, 220);
-          return;
+        } else {
+          // Step C: Confirm PAUSED (2) before flipping opacity: 0 -> 1
+          if (st === 2) {
+            const landed = Number(player.getCurrentTime?.() ?? targetSeconds);
+            const vData = player.getVideoData?.();
+            seekSettledRef.current = true;
+            setPhaseLabel('ready');
+            setFrameRevealed(true);
+            metaCbRef.current?.({
+              title: typeof vData?.title === 'string' ? vData.title : undefined,
+              landedSeconds: landed,
+              durationSeconds: dur > 0 ? Math.round(dur) : undefined,
+            });
+            statusCbRef.current?.('paused_ready', {
+              durationSeconds: dur > 0 ? Math.round(dur) : undefined,
+            });
+            return;
+          }
+          // Re-issue pause if still transitioning
+          player.mute();
+          player.pauseVideo();
         }
       } catch {
-        // ignore
+        // ignore transient errors while iframe initializes
       }
-      checkTimer = setTimeout(pollSeek, 200);
+      checkTimer = setTimeout(pollSeek, 180);
     };
 
     const hardFallback = setTimeout(() => {
       if (!cancelled && !seekSettledRef.current) {
-        // Do NOT reveal frame if seeking/pausing failed; trigger error handler so black screen remains & next movie is chosen
+        // Never reveal if loading/seeking/pausing failed — keep waiting screen & pick another movie
+        setFrameRevealed(false);
         setPhaseLabel('error');
         errorCbRef.current?.(-4);
       }
-    }, 11000);
+    }, 15000);
 
-    checkTimer = setTimeout(pollSeek, 250);
+    checkTimer = setTimeout(pollSeek, 300);
 
     seekCleanupRef.current = () => {
       cancelled = true;
@@ -164,7 +190,6 @@ export default function YouTubeFramePlayer({
     };
   }
 
-  // Mount & cue YouTube player once per challengeKey/videoId
   useEffect(() => {
     let destroyed = false;
     readyRef.current = false;
@@ -173,6 +198,7 @@ export default function YouTubeFramePlayer({
     seekCleanupRef.current?.();
     seekCleanupRef.current = null;
 
+    setFrameRevealed(false);
     setPhaseLabel('loading');
     statusCbRef.current?.('loading');
 
@@ -191,6 +217,7 @@ export default function YouTubeFramePlayer({
 
         loadTimeoutTimer = setTimeout(() => {
           if (!destroyed && !metadataSentRef.current && targetTimestampRef.current === null) {
+            setFrameRevealed(false);
             setPhaseLabel('error');
             errorCbRef.current?.(-2);
           }
@@ -209,12 +236,6 @@ export default function YouTubeFramePlayer({
               durationSeconds: rounded,
             });
             statusCbRef.current?.('metadata_ready', { durationSeconds: rounded });
-
-            if (targetTimestampRef.current !== null && targetTimestampRef.current > 0) {
-              startSeekToTimestamp(targetTimestampRef.current);
-            } else {
-              setPhaseLabel('awaiting_timestamp');
-            }
           }
         };
 
@@ -246,9 +267,12 @@ export default function YouTubeFramePlayer({
                   }
                 }
                 event.target.mute();
-                event.target.cueVideoById({ videoId, startSeconds: targetTimestampRef.current ?? 1 });
               } catch {
                 // ignore
+              }
+
+              if (targetTimestampRef.current !== null && targetTimestampRef.current > 0) {
+                startSeekToTimestamp(targetTimestampRef.current);
               }
 
               let attempts = 0;
@@ -284,6 +308,7 @@ export default function YouTubeFramePlayer({
               if (destroyed) return;
               if (loadTimeoutTimer) clearTimeout(loadTimeoutTimer);
               if (metaPollTimer) clearTimeout(metaPollTimer);
+              setFrameRevealed(false);
               setPhaseLabel('error');
               errorCbRef.current?.(Number(event?.data ?? 150));
             },
@@ -292,6 +317,7 @@ export default function YouTubeFramePlayer({
       })
       .catch(() => {
         if (!destroyed) {
+          setFrameRevealed(false);
           setPhaseLabel('error');
           errorCbRef.current?.(-3);
         }
@@ -312,7 +338,6 @@ export default function YouTubeFramePlayer({
     };
   }, [videoId, challengeKey, previewMode]);
 
-  // Trigger seek as soon as player-chosen HH:MM:SS timestamp arrives!
   useEffect(() => {
     if (timestampSeconds === null || timestampSeconds <= 0) return;
     if (!readyRef.current || seekSettledRef.current) return;
@@ -321,30 +346,39 @@ export default function YouTubeFramePlayer({
 
   return (
     <div className="relative w-full aspect-video bg-black rounded-2xl overflow-hidden shadow-2xl border border-white/15 select-none">
+      {/*
+        CRITICAL: Player container stays strictly opacity: 0 until the video has buffered,
+        seeked to the exact timestamp, played muted briefly to render a real frame, and paused!
+        Zero thumbnail, title, or loading spinner can ever appear on TV before reveal.
+      */}
       <div
         ref={containerRef}
-        className={`w-full h-full ${guessMaskEnabled ? 'pointer-events-none' : ''}`}
+        style={{
+          opacity: frameRevealed ? 1 : 0,
+          pointerEvents: frameRevealed && !guessMaskEnabled ? 'auto' : 'none',
+          transition: 'opacity 180ms ease-out',
+        }}
+        className="w-full h-full"
       />
 
-      {/* Stage 2: Fully opaque black curtain while loading, seeking, and pausing */}
-      {(phaseLabel === 'loading' || phaseLabel === 'awaiting_timestamp' || phaseLabel === 'seeking') && (
-        <div className="absolute inset-0 z-30 bg-black flex flex-col items-center justify-center gap-3 text-center p-6">
-          <div className="w-10 h-10 rounded-full border-4 border-amber-400 border-t-transparent animate-spin" />
-          <p className="text-lg font-black text-white">
-            {phaseLabel === 'loading' ? 'Preparing the scene…' : 'Seeking & freezing timestamp frame…'}
-          </p>
-          <p className="text-xs text-white/55">
-            MalluGamez • Guess the Movie — frame stays hidden until video is paused cleanly
-          </p>
+      {/* Waiting screen stays cleanly visible until frameRevealed === true */}
+      {!frameRevealed && phaseLabel !== 'error' && (
+        <div className="absolute inset-0 z-30 bg-black flex flex-col items-center justify-center gap-3 text-center p-8">
+          <div className="px-4 py-1.5 rounded-full bg-amber-400/15 border border-amber-400/35 text-xs font-black uppercase tracking-[0.25em] text-amber-300">
+            MalluGamez • Guess the Movie
+          </div>
+          <div className="w-10 h-10 rounded-full border-4 border-amber-400 border-t-transparent animate-spin mt-1" />
+          <p className="text-xl font-black text-white">{waitingTitle}</p>
+          <p className="text-xs text-white/55 max-w-md">{waitingSubtitle}</p>
         </div>
       )}
 
-      {/* Anti-spoiler presentation shields during guessing */}
-      {guessMaskEnabled && phaseLabel === 'ready' && (
+      {/* Anti-spoiler presentation shields during revealed guessing frame */}
+      {guessMaskEnabled && frameRevealed && (
         <>
           <div className="absolute inset-0 z-10 pointer-events-auto" />
           <div
-            className="absolute top-0 left-0 right-0 h-20 z-20 bg-gradient-to-b from-black via-black/95 to-transparent flex items-start justify-between px-4 pt-3"
+            className="absolute top-0 left-0 right-0 h-16 z-20 bg-black flex items-center justify-between px-4 border-b border-white/10"
             aria-hidden="true"
           >
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-bold text-white/80">
@@ -366,10 +400,10 @@ export default function YouTubeFramePlayer({
       )}
 
       {phaseLabel === 'error' && (
-        <div className="absolute inset-0 z-30 bg-red-950/90 flex flex-col items-center justify-center gap-2 text-center p-6">
-          <div className="text-4xl">⚠️</div>
-          <p className="text-base font-bold text-red-200">Video unavailable or embedding blocked</p>
-          <p className="text-xs text-red-300/75">Automatically selecting another movie…</p>
+        <div className="absolute inset-0 z-40 bg-black flex flex-col items-center justify-center gap-2 text-center p-6">
+          <div className="w-10 h-10 rounded-full border-4 border-amber-400 border-t-transparent animate-spin" />
+          <p className="text-base font-bold text-white">Selecting another Malayalam movie…</p>
+          <p className="text-xs text-white/50">Previous source could not embed — keeping screen clear</p>
         </div>
       )}
     </div>

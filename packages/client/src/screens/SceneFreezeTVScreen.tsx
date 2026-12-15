@@ -356,6 +356,8 @@ export default function SceneFreezeTVScreen({ hostIP }: Props) {
               timestampSeconds={ch.timestampSeconds}
               challengeKey={challengeKey}
               guessMaskEnabled={sfState.fsmState !== 'SHOWING_RESULT'}
+              waitingTitle={`Preparing ${sfState.activePlayerName || 'player'}’s scene at ${ch.timestampHms || ''}…`}
+              waitingSubtitle="Loading and pausing the exact frame silently — nothing is shown until it freezes!"
               onStatusChange={(status, meta) => {
                 sock.emit('scene-freeze:video-status', {
                   sessionId: sfState.sessionId,

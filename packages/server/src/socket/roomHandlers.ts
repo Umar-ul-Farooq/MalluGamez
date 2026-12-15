@@ -50,6 +50,9 @@ export function registerRoomHandlers(io: GameServer, socket: GameSocket, rm: Roo
       if (gameType === 'cinema-clue') {
         rm.ensureCinemaClueEngine(room.code, io);
       }
+      if (gameType === 'scene-freeze') {
+        rm.ensureSceneFreezeEngine(room.code, io);
+      }
       if (room.hostToken) {
         socket.emit('room:host-token', {
           hostToken: room.hostToken,
@@ -105,6 +108,10 @@ export function registerRoomHandlers(io: GameServer, socket: GameSocket, rm: Roo
         const engine = rm.ensureCinemaClueEngine(room.code, io);
         socket.emit('cinema-clue:state', engine.getPublicState());
       }
+      if (room.gameType === 'scene-freeze') {
+        const engine = rm.ensureSceneFreezeEngine(room.code, io);
+        socket.emit('scene-freeze:state', engine.getPublicState());
+      }
       console.log(`[room] Host socket reclaimed room ${room.code}`);
     } catch (err: any) {
       socket.emit('room:error', err.message);
@@ -154,6 +161,15 @@ export function registerRoomHandlers(io: GameServer, socket: GameSocket, rm: Roo
       if (room.gameType === 'cinema-clue') {
         const engine = rm.ensureCinemaClueEngine(room.code, io);
         socket.emit('cinema-clue:state', engine.getPublicState());
+      }
+      if (room.gameType === 'scene-freeze') {
+        const engine = rm.ensureSceneFreezeEngine(room.code, io);
+        socket.emit('scene-freeze:state', engine.getPublicState());
+        io.to(room.code).emit('scene-freeze:event', {
+          type: 'player_joined',
+          sessionId: engine.getSessionId(),
+          detail: { playerId: player.id, playerName: player.name },
+        });
       }
       console.log(`[room] ${playerName} joined room ${room.code}`);
     } catch (err: any) {

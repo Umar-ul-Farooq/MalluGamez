@@ -11,6 +11,7 @@ import { registerDrawIdentifyHandlers } from './drawIdentifyHandlers';
 import { registerFastestFingerHandlers } from './fastestFingerHandlers';
 import { registerLastWordHandlers } from './lastWordHandlers';
 import { registerCinemaClueHandlers } from './cinemaClueHandlers';
+import { registerSceneFreezeHandlers } from './sceneFreezeHandlers';
 
 export type GameServer = Server<ClientToServerEvents, ServerToClientEvents>;
 
@@ -31,6 +32,7 @@ export function registerSocketHandlers(io: GameServer) {
     registerFastestFingerHandlers(io, socket, roomManager);
     registerLastWordHandlers(io, socket, roomManager);
     registerCinemaClueHandlers(io, socket, roomManager);
+    registerSceneFreezeHandlers(io, socket, roomManager);
 
     socket.on('disconnect', () => {
       console.log(`[socket] disconnected: ${socket.id}`);

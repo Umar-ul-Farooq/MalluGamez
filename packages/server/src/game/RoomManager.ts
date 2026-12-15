@@ -1,4 +1,4 @@
-import type { Room, Player, RoomSettings, RoomPublicState, GameType, CharadesSettings, ImposterSettings, EmojiSettings, DrawIdentifySettings, FastestFingerSettings, LastWordSettings, CinemaClueSettings } from '@chitram/shared';
+import type { Room, Player, RoomSettings, RoomPublicState, GameType, CharadesSettings, ImposterSettings, EmojiSettings, DrawIdentifySettings, FastestFingerSettings, LastWordSettings, CinemaClueSettings, SceneFreezeSettings } from '@chitram/shared';
 import type { GameServer } from '../socket/index';
 import { GameEngine } from './GameEngine';
 import { WordBank } from './WordBank';
@@ -9,6 +9,7 @@ import { DrawIdentifyEngine } from './DrawIdentifyEngine';
 import { FastestFingerEngine } from './FastestFingerEngine';
 import { LastWordEngine } from './LastWordEngine';
 import { CinemaClueEngine } from './CinemaClueEngine';
+import { SceneFreezeEngine } from './SceneFreezeEngine';
 
 function generateRoomCode(): string {
   return Math.random().toString(36).substring(2, 6).toUpperCase();
@@ -25,6 +26,7 @@ export class RoomManager {
   private fastestFingerEngines = new Map<string, FastestFingerEngine>();
   private lastWordEngines = new Map<string, LastWordEngine>();
   private cinemaClueEngines = new Map<string, CinemaClueEngine>();
+  private sceneFreezeEngines = new Map<string, SceneFreezeEngine>();
   private disconnectTimeouts = new Map<string, NodeJS.Timeout>();
 
   // ─── Create / Join ──────────────────────────────────────────────────────
@@ -100,6 +102,13 @@ export class RoomManager {
         difficulty: 'mixed',
         teamAName: 'Team A',
         teamBName: 'Team B',
+      } : undefined,
+      sceneFreezeSettings: gameType === 'scene-freeze' ? {
+        mode: 'multiplayer',
+        difficulty: 'mixed',
+        winningScore: 5,
+        roundDurationSeconds: 30,
+        pointsPerCorrect: 1,
       } : undefined,
       currentRound: 0,
       currentDrawerId: null,
@@ -245,11 +254,17 @@ export class RoomManager {
         cinemaClueEngine.handlePlayerReconnect(oldSocketId, socketId, existingPlayer);
       }
 
+      // Notify Scene Freeze engine of reconnection
+      const sceneFreezeEngine = this.sceneFreezeEngines.get(code);
+      if (sceneFreezeEngine) {
+        sceneFreezeEngine.handlePlayerReconnect(oldSocketId, socketId, existingPlayer);
+      }
+
       return { room, player: existingPlayer };
     }
 
     // New player joining (even mid-game)
-    const maxPlayers = room.gameType === 'charades' ? 24 : room.gameType === 'imposter' ? 12 : room.gameType === 'emoji' ? 20 : 16;
+    const maxPlayers = room.gameType === 'charades' ? 24 : room.gameType === 'imposter' ? 12 : room.gameType === 'emoji' ? 20 : room.gameType === 'scene-freeze' ? 9 : 16;
     if (room.players.length >= maxPlayers) throw new Error('Room is full');
 
     const player: Player = {
@@ -441,6 +456,30 @@ export class RoomManager {
     return engine;
   }
 
+  // ─── Scene Freeze Integration ─────────────────────────────────────────────
+
+  getSceneFreezeEngine(code: string): SceneFreezeEngine | undefined {
+    return this.sceneFreezeEngines.get(code);
+  }
+
+  ensureSceneFreezeEngine(code: string, io: GameServer): SceneFreezeEngine {
+    let engine = this.sceneFreezeEngines.get(code);
+    if (!engine) {
+      const room = this.rooms.get(code);
+      if (!room) throw new Error('Room not found');
+      const settings: SceneFreezeSettings = room.sceneFreezeSettings ?? {
+        mode: 'multiplayer',
+        difficulty: 'mixed',
+        winningScore: 5,
+        roundDurationSeconds: 30,
+        pointsPerCorrect: 1,
+      };
+      engine = new SceneFreezeEngine(room, io, settings);
+      this.sceneFreezeEngines.set(code, engine);
+    }
+    return engine;
+  }
+
   // ─── Settings ───────────────────────────────────────────────────────────
 
   updateSettings(code: string, settings: RoomSettings) {
@@ -603,6 +642,7 @@ export class RoomManager {
     room.fastestFingerState = undefined;
     room.lastWordState = undefined;
     room.cinemaClueState = undefined;
+    room.sceneFreezeState = undefined;
 
     // Reset and stop Imposter engine if present
     const imposterEngine = this.imposterEngines.get(code);
@@ -619,6 +659,7 @@ export class RoomManager {
     this.fastestFingerEngines.get(code)?.stop();
     this.lastWordEngines.get(code)?.stop();
     this.cinemaClueEngines.get(code)?.stop();
+    this.sceneFreezeEngines.get(code)?.stop();
 
     // Cancel all disconnect timers for this room
     for (const [key, timer] of this.disconnectTimeouts.entries()) {
@@ -668,6 +709,8 @@ export class RoomManager {
     this.lastWordEngines.delete(code);
     this.cinemaClueEngines.get(code)?.stop();
     this.cinemaClueEngines.delete(code);
+    this.sceneFreezeEngines.get(code)?.stop();
+    this.sceneFreezeEngines.delete(code);
   }
 
   // ─── Helpers ────────────────────────────────────────────────────────────

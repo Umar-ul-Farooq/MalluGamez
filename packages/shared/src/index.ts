@@ -1,6 +1,6 @@
 // ─── Game Platform ──────────────────────────────────────────────────────────
 
-export type GameType = 'pictionary' | 'charades' | 'imposter' | 'emoji' | 'draw-identify' | 'fastest-finger' | 'last-word' | 'cinema-clue';
+export type GameType = 'pictionary' | 'charades' | 'imposter' | 'emoji' | 'draw-identify' | 'fastest-finger' | 'last-word' | 'cinema-clue' | 'scene-freeze';
 
 // ─── Players ────────────────────────────────────────────────────────────────
 
@@ -40,6 +40,7 @@ export interface Room {
   fastestFingerSettings?: FastestFingerSettings;
   lastWordSettings?: LastWordSettings;
   cinemaClueSettings?: CinemaClueSettings;
+  sceneFreezeSettings?: SceneFreezeSettings;
   currentRound: number;
   currentDrawerId: string | null;
   currentWord: string | null;       // only sent to drawer
@@ -51,6 +52,7 @@ export interface Room {
   fastestFingerState?: FastestFingerPublicState;
   lastWordState?: LastWordPublicState;
   cinemaClueState?: CinemaCluePublicState;
+  sceneFreezeState?: SceneFreezePublicState;
   sessionId?: string | null;
   hostToken?: string;
 }
@@ -462,6 +464,87 @@ export interface CinemaCluePublicState {
   revealInfo: CinemaClueRevealInfo | null;
 }
 
+// ─── Scene Freeze – Malayalam Cinema Frame Challenge Types ───────────────────
+
+export type SceneFreezeMode = 'single' | 'two-player' | 'multiplayer';
+export type SceneFreezeDifficultyFilter = 'easy' | 'medium' | 'hard' | 'mixed';
+
+export type SceneFreezeGameState =
+  | 'WAITING_FOR_PLAYERS'
+  | 'STARTING_GAME'
+  | 'SELECTING_CHALLENGE'
+  | 'LOADING_VIDEO'
+  | 'SEEKING_TO_TIMESTAMP'
+  | 'PREPARING_GUESS'
+  | 'GUESSING'
+  | 'VALIDATING_ANSWER'
+  | 'SHOWING_RESULT'
+  | 'NEXT_PLAYER'
+  | 'GAME_COMPLETED';
+
+export type SceneFreezeEventType =
+  | 'player_joined'
+  | 'game_started'
+  | 'challenge_selected'
+  | 'video_loading'
+  | 'video_ready'
+  | 'guessing_started'
+  | 'answer_submitted'
+  | 'answer_result'
+  | 'score_updated'
+  | 'player_turn_changed'
+  | 'game_completed';
+
+export interface SceneFreezeSettings {
+  mode: SceneFreezeMode;
+  difficulty: SceneFreezeDifficultyFilter;
+  winningScore: number;        // default 5
+  roundDurationSeconds: number; // default 30
+  pointsPerCorrect: number;    // default 1
+}
+
+export interface SceneFreezePublicChallenge {
+  challengeId: string;
+  youtubeVideoId: string;
+  timestampSeconds: number;
+  difficulty: 'easy' | 'medium' | 'hard';
+  category?: string;
+}
+
+export interface SceneFreezeRevealResult {
+  isCorrect: boolean;
+  timedOut: boolean;
+  submittedGuess: string | null;
+  playerId: string;
+  playerName: string;
+  pointsAwarded: number;
+  title: string;
+  originalTitle: string;
+  releaseYear: number;
+  director?: string;
+}
+
+export interface SceneFreezePublicState {
+  sessionId: string;
+  roundNumber: number;
+  fsmState: SceneFreezeGameState;
+  mode: SceneFreezeMode;
+  difficulty: SceneFreezeDifficultyFilter;
+  winningScore: number;
+  roundDurationSeconds: number;
+  pointsPerCorrect: number;
+  playerQueueIds: string[];
+  activePlayerId: string | null;
+  activePlayerName: string | null;
+  currentChallenge: SceneFreezePublicChallenge | null;
+  hasAnsweredCurrentChallenge: boolean;
+  timerDeadlineMs: number | null;
+  lastResult: SceneFreezeRevealResult | null;
+  winnerId: string | null;
+  winnerName: string | null;
+  skipNotice: string | null;
+}
+
 // ─── Socket.IO Events (Client → Server) ─────────────────────────────────────
 
 export interface ClientToServerEvents {
@@ -545,6 +628,23 @@ export interface ClientToServerEvents {
   'cinema-clue:start-game': () => void; // host only
   'cinema-clue:submit-guess': (payload: { guess: string; sessionId: string; questionId: string; clueIndex: number }) => void;
   'cinema-clue:restart-game': () => void; // host only
+
+  // ── Scene Freeze (YouTube Frame Challenge) Events ──
+  'scene-freeze:update-settings': (payload: Partial<SceneFreezeSettings>) => void; // host only
+  'scene-freeze:start-game': () => void; // host only
+  'scene-freeze:video-status': (payload: {
+    sessionId: string;
+    challengeId: string;
+    status: 'loading' | 'seeking' | 'paused_ready' | 'error';
+    errorCode?: number;
+  }) => void; // TV host only
+  'scene-freeze:submit-answer': (payload: {
+    guess: string;
+    sessionId: string;
+    challengeId: string;
+  }) => void; // active player only
+  'scene-freeze:next-turn': () => void; // host or auto advance
+  'scene-freeze:restart-game': () => void; // host only
 }
 
 // ─── Socket.IO Events (Server → Client) ─────────────────────────────────────
@@ -626,6 +726,20 @@ export interface ServerToClientEvents {
     isDuplicate?: boolean;
     message: string;
     points?: number;
+  }) => void;
+
+  // Scene Freeze (YouTube Frame Challenge)
+  'scene-freeze:state': (state: SceneFreezePublicState) => void;
+  'scene-freeze:event': (payload: {
+    type: SceneFreezeEventType;
+    sessionId: string;
+    detail?: Record<string, unknown>;
+  }) => void;
+  'scene-freeze:answer-result': (payload: {
+    challengeId: string;
+    isCorrect: boolean;
+    message: string;
+    pointsAwarded: number;
   }) => void;
 }
 

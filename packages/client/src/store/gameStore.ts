@@ -13,6 +13,7 @@ import type {
   FastestFingerPublicState,
   LastWordPublicState,
   CinemaCluePublicState,
+  SceneFreezePublicState,
 } from '@chitram/shared';
 
 export interface Toast {
@@ -90,6 +91,16 @@ interface GameState {
     seq: number;
   } | null;
 
+  // ─── Scene Freeze In-game ─────────────────────────────────────────────────
+  sceneFreezeState: SceneFreezePublicState | null;
+  sceneFreezeAnswerResult: {
+    challengeId: string;
+    isCorrect: boolean;
+    message: string;
+    pointsAwarded: number;
+    seq: number;
+  } | null;
+
   // ─── UI ───────────────────────────────────────────────────────────────────
   toasts: Toast[];
 
@@ -129,6 +140,13 @@ interface GameState {
     isDuplicate?: boolean;
     message: string;
     points?: number;
+  } | null) => void;
+  setSceneFreezeState: (s: SceneFreezePublicState) => void;
+  setSceneFreezeAnswerResult: (r: {
+    challengeId: string;
+    isCorrect: boolean;
+    message: string;
+    pointsAwarded: number;
   } | null) => void;
   handleCharadesRoundEnd: (p: {
     result: 'correct' | 'timeout';
@@ -173,6 +191,8 @@ export const useGameStore = create<GameState>((set, get) => ({
   lastWordFeedback: null,
   cinemaClueState: null,
   cinemaClueGuessFeedback: null,
+  sceneFreezeState: null,
+  sceneFreezeAnswerResult: null,
   toasts: [],
 
   setMyId:      (id) => set({ myId: id }),
@@ -234,6 +254,13 @@ export const useGameStore = create<GameState>((set, get) => ({
         ? { ...f, seq: (state.cinemaClueGuessFeedback?.seq ?? 0) + 1 }
         : null,
     })),
+  setSceneFreezeState: (s) => set({ sceneFreezeState: s }),
+  setSceneFreezeAnswerResult: (r) =>
+    set(state => ({
+      sceneFreezeAnswerResult: r
+        ? { ...r, seq: (state.sceneFreezeAnswerResult?.seq ?? 0) + 1 }
+        : null,
+    })),
   handleCharadesRoundEnd: (p) => {
     set({ lastCharadesRoundEnd: p, secretMovie: null });
     const teamName = p.pointsAwardedTo === 'A'
@@ -264,7 +291,8 @@ export const useGameStore = create<GameState>((set, get) => ({
     drawIdentifyState: null, drawIdentifySecretList: [], lastTickedObject: null,
     fastestFingerState: null, fastestFingerGuessFeedback: null,
     lastWordState: null, lastWordFeedback: null,
-    cinemaClueState: null, cinemaClueGuessFeedback: null, toasts: [],
+    cinemaClueState: null, cinemaClueGuessFeedback: null,
+    sceneFreezeState: null, sceneFreezeAnswerResult: null, toasts: [],
   }),
 }));
 

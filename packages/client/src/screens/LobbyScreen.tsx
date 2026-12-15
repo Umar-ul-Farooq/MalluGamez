@@ -9,6 +9,7 @@ import DrawIdentifyMobileScreen from './DrawIdentifyMobileScreen';
 import FastestFingerMobileScreen from './FastestFingerMobileScreen';
 import LastWordMobileScreen from './LastWordMobileScreen';
 import CinemaClueMobileScreen from './CinemaClueMobileScreen';
+import SceneFreezeMobileScreen from './SceneFreezeMobileScreen';
 
 type JoinState = 'form' | 'waiting';
 
@@ -179,6 +180,11 @@ export default function LobbyScreen() {
   // If this room is for Cinema Clue Battle, render CinemaClue Mobile Controller
   if (room.gameType === 'cinema-clue') {
     return <CinemaClueMobileScreen />;
+  }
+
+  // If this room is for Scene Freeze, render SceneFreeze Mobile Controller
+  if (room.gameType === 'scene-freeze') {
+    return <SceneFreezeMobileScreen />;
   }
 
   const players = room.players.filter(p => !p.isHost);

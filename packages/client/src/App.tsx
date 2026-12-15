@@ -7,6 +7,8 @@ import DrawingScreen from './screens/DrawingScreen';
 import GuessingScreen from './screens/GuessingScreen';
 import LeaderboardScreen from './screens/LeaderboardScreen';
 import EmojiSinglePlayerScreen from './screens/EmojiSinglePlayerScreen';
+import SceneFreezeSinglePlayerScreen from './screens/SceneFreezeSinglePlayerScreen';
+import SceneFreezeAdminScreen from './screens/SceneFreezeAdminScreen';
 import ToastContainer from './components/ToastContainer';
 
 function AppInner() {
@@ -23,6 +25,8 @@ function AppInner() {
         <Route path="/guess"       element={<GuessingScreen />} />
         <Route path="/leaderboard" element={<LeaderboardScreen />} />
         <Route path="/single-player/emoji" element={<EmojiSinglePlayerScreen />} />
+        <Route path="/single-player/scene-freeze" element={<SceneFreezeSinglePlayerScreen />} />
+        <Route path="/admin/scene-freeze" element={<SceneFreezeAdminScreen />} />
       </Routes>
       <ToastContainer />
     </>

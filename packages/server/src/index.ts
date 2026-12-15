@@ -8,6 +8,9 @@ import path from 'path';
 import fs from 'fs';
 import type { ClientToServerEvents, ServerToClientEvents } from '@chitram/shared';
 import { registerSocketHandlers } from './socket/index';
+import { sceneFreezeDb } from './db/SceneFreezeDatabase';
+import { createSceneFreezeAdminRouter } from './routes/sceneFreezeAdminRoutes';
+import { createSceneFreezeSingleRouter } from './routes/sceneFreezeSingleRoutes';
 
 const app = express();
 const httpServer = createServer(app);
@@ -45,6 +48,10 @@ app.get('/api/host-ip', (_req, res) => {
   const ip = getLocalIP();
   res.json({ ip });
 });
+
+// Scene Freeze database admin & single-player REST APIs
+app.use('/api/scene-freeze', createSceneFreezeAdminRouter(sceneFreezeDb));
+app.use('/api/scene-freeze/single', createSceneFreezeSingleRouter(sceneFreezeDb));
 
 function getLocalIP(): string {
   const nets = os.networkInterfaces();

@@ -154,6 +154,23 @@ const GAMES: GameItem[] = [
     status: 'live',
     hostUrl: '/tv?game=cinema-clue',
   },
+  {
+    id: 'scene-freeze',
+    title: 'Scene Freeze – Frame Challenge',
+    malayalamTitle: 'സീൻ ഫ്രീസ്',
+    subtitle: 'യഥാർത്ഥ സിനിമാ രംഗം കണ്ടു സിനിമ കണ്ടെത്തൂ!',
+    description: 'Watch a paused real YouTube Malayalam movie frame on the TV and identify the film on your phone! Solo, 2-Player, & Multiplayer!',
+    emoji: '🎞️🎬',
+    mode: 'both',
+    playerCount: '1–8 Players',
+    badge: 'NEW',
+    badgeColor: 'bg-amber-500 text-black font-black',
+    gradient: 'from-slate-900/80 via-amber-950/30 to-gray-950',
+    borderColor: 'border-amber-500/50 hover:border-amber-400',
+    status: 'live',
+    hostUrl: '/tv?game=scene-freeze',
+    playUrl: '/single-player/scene-freeze',
+  },
 
   // ─── Single Player Coming Soon Games ───
   {
@@ -229,8 +246,8 @@ export default function HomeScreen() {
 
   const multiplayerGames = GAMES.filter(g => g.mode === 'multiplayer' || g.mode === 'both');
   const singleplayerGames = [
-    // Include Emoji Challenge in single player
-    ...GAMES.filter(g => g.id === 'emoji-multi'),
+    // Include Emoji Challenge & Scene Freeze in single player
+    ...GAMES.filter(g => g.id === 'emoji-multi' || g.id === 'scene-freeze'),
     // And future single-player games
     ...GAMES.filter(g => g.mode === 'singleplayer'),
   ];
@@ -260,8 +277,15 @@ export default function HomeScreen() {
             </p>
           </div>
 
-          {/* Direct Mobile Join Button */}
+          {/* Direct Mobile Join Button + Scene Freeze Admin */}
           <div className="flex flex-col sm:flex-row items-center gap-3 w-full md:w-auto">
+            <button
+              onClick={() => navigate('/admin/scene-freeze')}
+              className="btn-secondary w-full sm:w-auto px-5 py-4 text-xs font-bold text-amber-300 border border-amber-400/30 rounded-2xl hover:bg-amber-500/15 transition-all"
+              title="Manage Scene Freeze movies and YouTube timestamps"
+            >
+              ⚙️ Scene Freeze Admin
+            </button>
             <button
               onClick={() => navigate('/lobby')}
               className="btn-primary w-full sm:w-auto px-8 py-4 bg-amber-500 hover:bg-amber-400 text-gray-950 font-black text-lg rounded-2xl shadow-xl shadow-amber-950/50 flex items-center justify-center gap-3 active:scale-95 transition-all"

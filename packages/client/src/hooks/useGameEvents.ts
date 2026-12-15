@@ -222,6 +222,15 @@ export function useGameEvents() {
       store.setCinemaClueGuessFeedback(res);
     });
 
+    // ── Scene Freeze Events ──
+    socket.on('scene-freeze:state', store.setSceneFreezeState);
+    socket.on('scene-freeze:answer-result', (res) => {
+      store.setSceneFreezeAnswerResult(res);
+    });
+    socket.on('scene-freeze:event', () => {
+      // Telemetry lifecycle event synced for TV/Mobile hooks
+    });
+
     // If already connected when this effect runs
     if (socket.connected) onConnect();
 
@@ -257,6 +266,9 @@ export function useGameEvents() {
       socket.off('last-word:answer-feedback');
       socket.off('cinema-clue:state');
       socket.off('cinema-clue:guess-result');
+      socket.off('scene-freeze:state');
+      socket.off('scene-freeze:answer-result');
+      socket.off('scene-freeze:event');
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

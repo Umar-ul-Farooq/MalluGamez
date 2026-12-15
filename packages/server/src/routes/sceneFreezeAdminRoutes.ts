@@ -22,6 +22,12 @@ export function createSceneFreezeAdminRouter(db: SceneFreezeDatabase): Router {
     res.json({
       activeMovies: s.active_movies,
       totalMovies: s.total_movies,
+      verifiedPlayableMovies: s.verified_playable_movies,
+      unverifiedMovies: s.unverified_movies,
+      unavailableMovies: s.unavailable_movies,
+      moviesWithSubtitles: s.movies_with_subtitles,
+      moviesWithSelectableSubtitles: s.movies_with_selectable_subtitles,
+      moviesWithHardcodedSubtitles: s.movies_with_hardcoded_subtitles,
       schemaVersion: s.schema_version,
     });
   });
@@ -49,10 +55,14 @@ export function createSceneFreezeAdminRouter(db: SceneFreezeDatabase): Router {
       original_title,
       release_year,
       language,
+      actors,
       director,
+      genre,
       youtube_video_id,
       accepted_english_answers,
       accepted_malayalam_answers,
+      verification_status,
+      subtitle_status,
       is_active,
     } = req.body || {};
 
@@ -61,10 +71,14 @@ export function createSceneFreezeAdminRouter(db: SceneFreezeDatabase): Router {
       original_title,
       release_year: Number(release_year),
       language: language || 'Malayalam',
+      actors: Array.isArray(actors) ? actors : undefined,
       director,
+      genre,
       youtube_video_id,
       accepted_english_answers: Array.isArray(accepted_english_answers) ? accepted_english_answers : [],
       accepted_malayalam_answers: Array.isArray(accepted_malayalam_answers) ? accepted_malayalam_answers : [],
+      verification_status,
+      subtitle_status,
       is_active: is_active !== false,
     });
 
@@ -82,7 +96,7 @@ export function createSceneFreezeAdminRouter(db: SceneFreezeDatabase): Router {
   // Toggle active/inactive status
   router.post('/admin/movies/:movieId/toggle', adminAuth, (req, res) => {
     const result = db.toggleMovieActive(req.params.movieId);
-    if (result.error) return res.status(404).json({ error: result.error });
+    if (result.error) return res.status(400).json({ error: result.error });
     return res.json({ movie: result.movie });
   });
 

@@ -6,16 +6,24 @@
  *   3. Live headless browser YT.Player IFrame API (cueVideoById + getDuration() >= 6000s, zero embed error)
  */
 
+export type MovieVerificationStatus = 'verified_playable' | 'unverified' | 'unavailable';
+export type MovieSubtitleStatus = 'none' | 'selectable_cc_disabled' | 'hardcoded' | 'unknown';
+
 export interface VerifiedMovieSeed {
   id: string;
   title: string;
   original_title: string;
   release_year: number;
+  actors?: string[];
   director?: string;
+  genre?: string;
   youtube_video_id: string;
-  duration_seconds: number;
+  duration_seconds?: number;
   accepted_english_answers: string[];
   accepted_malayalam_answers: string[];
+  verification_status?: MovieVerificationStatus;
+  subtitle_status?: MovieSubtitleStatus;
+  is_active?: boolean;
 }
 
 export const SEED_MALAYALAM_MOVIES: VerifiedMovieSeed[] = [

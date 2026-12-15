@@ -7,6 +7,8 @@ import {
   type SceneFreezeDbSchemaV2,
   type SceneFreezeMovieV2Record,
 } from './migrations/002_movie_library_and_seed';
+import { applyMigration003 } from './migrations/003_expand_300_movies';
+import type { MovieSubtitleStatus, MovieVerificationStatus } from './seedMalayalamMovies';
 
 export type SceneFreezeMovieRecord = SceneFreezeMovieV2Record;
 
@@ -158,8 +160,9 @@ export class SceneFreezeDatabase {
     }
 
     const v2 = applyMigration002(migrated);
-    this.saveRaw(v2);
-    return v2;
+    const v3 = applyMigration003(v2);
+    this.saveRaw(v3);
+    return v3;
   }
 
   private saveRaw(db: SceneFreezeDbSchemaV2): void {
@@ -178,12 +181,25 @@ export class SceneFreezeDatabase {
 
   getStats() {
     const totalMovies = this.data.movies.length;
-    const activeMovies = this.data.movies.filter((m) => m.is_active).length;
+    const verifiedPlayable = this.data.movies.filter((m) => m.verification_status === 'verified_playable').length;
+    const unverified = this.data.movies.filter((m) => m.verification_status === 'unverified').length;
+    const unavailable = this.data.movies.filter((m) => m.verification_status === 'unavailable').length;
+    const activeMovies = this.listActiveMovies().length;
+    const withSelectableCC = this.data.movies.filter((m) => m.subtitle_status === 'selectable_cc_disabled').length;
+    const withHardcodedSubs = this.data.movies.filter((m) => m.subtitle_status === 'hardcoded').length;
+    const withSubtitles = withSelectableCC + withHardcodedSubs;
+
     return {
       schema_version: this.data.schema_version,
       applied_migrations: this.data.applied_migrations,
       total_movies: totalMovies,
       active_movies: activeMovies,
+      verified_playable_movies: verifiedPlayable,
+      unverified_movies: unverified,
+      unavailable_movies: unavailable,
+      movies_with_subtitles: withSubtitles,
+      movies_with_selectable_subtitles: withSelectableCC,
+      movies_with_hardcoded_subtitles: withHardcodedSubs,
     };
   }
 
@@ -192,7 +208,9 @@ export class SceneFreezeDatabase {
   }
 
   listActiveMovies(): SceneFreezeMovieRecord[] {
-    return this.data.movies.filter((m) => m.is_active);
+    return this.data.movies.filter(
+      (m) => m.is_active && m.verification_status === 'verified_playable' && Boolean(m.youtube_video_id),
+    );
   }
 
   getMovie(movieId: string): SceneFreezeMovieRecord | undefined {
@@ -229,10 +247,14 @@ export class SceneFreezeDatabase {
     original_title?: string;
     release_year: number;
     language?: string;
+    actors?: string[];
     director?: string;
-    youtube_video_id: string;
+    genre?: string;
+    youtube_video_id?: string;
     accepted_english_answers?: string[];
     accepted_malayalam_answers?: string[];
+    verification_status?: MovieVerificationStatus;
+    subtitle_status?: MovieSubtitleStatus;
     is_active?: boolean;
   }): { movie?: SceneFreezeMovieRecord; error?: string } {
     const title = input.title?.trim();
@@ -249,9 +271,19 @@ export class SceneFreezeDatabase {
       return { error: 'Only Malayalam-language films are permitted in Scene Freeze.' };
     }
 
-    const videoId = parseYouTubeVideoId(input.youtube_video_id || '');
-    if (!videoId) {
-      return { error: 'Valid YouTube video ID or URL is required.' };
+    const rawVid = (input.youtube_video_id || '').trim();
+    let videoId = '';
+    if (rawVid) {
+      const parsed = parseYouTubeVideoId(rawVid);
+      if (!parsed) return { error: 'Invalid YouTube video ID or URL.' };
+      videoId = parsed;
+    }
+
+    const verificationStatus: MovieVerificationStatus = input.verification_status
+      ?? (videoId ? 'verified_playable' : 'unverified');
+
+    if (verificationStatus === 'verified_playable' && !videoId) {
+      return { error: 'A valid YouTube video ID is required for verified playable movies.' };
     }
 
     const normTitle = normalizeSceneFreezeAnswer(title);
@@ -262,9 +294,11 @@ export class SceneFreezeDatabase {
       return { error: `Movie "${title} (${releaseYear})" already exists in the library.` };
     }
 
-    const dupVideo = this.data.movies.find((m) => m.youtube_video_id === videoId);
-    if (dupVideo) {
-      return { error: `YouTube video "${videoId}" is already linked to "${dupVideo.title}".` };
+    if (videoId) {
+      const dupVideo = this.data.movies.find((m) => m.youtube_video_id === videoId);
+      if (dupVideo) {
+        return { error: `YouTube video "${videoId}" is already linked to "${dupVideo.title}".` };
+      }
     }
 
     const engAnswers = dedupeStrings([title, ...(input.accepted_english_answers || [])]);
@@ -280,12 +314,16 @@ export class SceneFreezeDatabase {
       original_title: originalTitle || title,
       release_year: releaseYear,
       language: 'Malayalam',
+      actors: Array.isArray(input.actors) ? dedupeStrings(input.actors) : undefined,
       director: input.director?.trim() || undefined,
+      genre: input.genre?.trim() || undefined,
       youtube_video_id: videoId,
       accepted_english_answers: engAnswers,
       accepted_malayalam_answers: malAnswers,
       aliases: dedupeStrings([title, originalTitle, ...engAnswers, ...malAnswers]),
-      is_active: input.is_active !== false,
+      verification_status: verificationStatus,
+      subtitle_status: input.subtitle_status ?? 'unknown',
+      is_active: verificationStatus === 'verified_playable' ? (input.is_active !== false) : false,
       created_at: now,
       updated_at: now,
     };
@@ -301,10 +339,14 @@ export class SceneFreezeDatabase {
       title: string;
       original_title: string;
       release_year: number;
+      actors: string[];
       director: string;
+      genre: string;
       youtube_video_id: string;
       accepted_english_answers: string[];
       accepted_malayalam_answers: string[];
+      verification_status: MovieVerificationStatus;
+      subtitle_status: MovieSubtitleStatus;
       is_active: boolean;
     }>,
   ): { movie?: SceneFreezeMovieRecord; error?: string } {
@@ -321,13 +363,18 @@ export class SceneFreezeDatabase {
 
     let nextVideoId = movie.youtube_video_id;
     if (updates.youtube_video_id !== undefined) {
-      const parsed = parseYouTubeVideoId(updates.youtube_video_id);
-      if (!parsed) return { error: 'Invalid YouTube video ID or URL.' };
-      const dupVideo = this.data.movies.find((m) => m.id !== movieId && m.youtube_video_id === parsed);
-      if (dupVideo) {
-        return { error: `YouTube video "${parsed}" is already linked to "${dupVideo.title}".` };
+      const trimmed = updates.youtube_video_id.trim();
+      if (!trimmed) {
+        nextVideoId = '';
+      } else {
+        const parsed = parseYouTubeVideoId(trimmed);
+        if (!parsed) return { error: 'Invalid YouTube video ID or URL.' };
+        const dupVideo = this.data.movies.find((m) => m.id !== movieId && m.youtube_video_id === parsed);
+        if (dupVideo) {
+          return { error: `YouTube video "${parsed}" is already linked to "${dupVideo.title}".` };
+        }
+        nextVideoId = parsed;
       }
-      nextVideoId = parsed;
     }
 
     const dupTitle = this.data.movies.find(
@@ -340,10 +387,20 @@ export class SceneFreezeDatabase {
     movie.title = nextTitle;
     movie.original_title = updates.original_title !== undefined ? (updates.original_title.trim() || nextTitle) : movie.original_title;
     movie.release_year = nextYear;
+    if (updates.actors !== undefined) movie.actors = dedupeStrings(updates.actors);
     if (updates.director !== undefined) movie.director = updates.director.trim() || undefined;
-    movie.youtube_video_id = nextVideoId;
-    if (updates.youtube_video_id !== undefined && updates.youtube_video_id !== nextVideoId) {
+    if (updates.genre !== undefined) movie.genre = updates.genre.trim() || undefined;
+    if (updates.youtube_video_id !== undefined && nextVideoId !== movie.youtube_video_id) {
       movie.duration_seconds = undefined;
+    }
+    movie.youtube_video_id = nextVideoId;
+    if (updates.verification_status !== undefined) {
+      movie.verification_status = updates.verification_status;
+    } else if (!nextVideoId) {
+      movie.verification_status = 'unverified';
+    }
+    if (updates.subtitle_status !== undefined) {
+      movie.subtitle_status = updates.subtitle_status;
     }
     if (updates.accepted_english_answers !== undefined) {
       movie.accepted_english_answers = dedupeStrings([movie.title, ...updates.accepted_english_answers]);
@@ -354,7 +411,9 @@ export class SceneFreezeDatabase {
       movie.accepted_malayalam_answers = dedupeStrings(updates.accepted_malayalam_answers);
     }
     if (updates.is_active !== undefined) {
-      movie.is_active = Boolean(updates.is_active);
+      movie.is_active = Boolean(updates.is_active) && movie.verification_status === 'verified_playable' && Boolean(movie.youtube_video_id);
+    } else if (movie.verification_status !== 'verified_playable' || !movie.youtube_video_id) {
+      movie.is_active = false;
     }
 
     movie.aliases = dedupeStrings([
@@ -371,6 +430,9 @@ export class SceneFreezeDatabase {
   toggleMovieActive(movieId: string): { movie?: SceneFreezeMovieRecord; error?: string } {
     const movie = this.getMovie(movieId);
     if (!movie) return { error: 'Movie not found.' };
+    if (!movie.is_active && (movie.verification_status !== 'verified_playable' || !movie.youtube_video_id)) {
+      return { error: 'Cannot activate an unverified or unavailable movie until a verified YouTube video ID is attached.' };
+    }
     movie.is_active = !movie.is_active;
     movie.updated_at = new Date().toISOString();
     this.persist();

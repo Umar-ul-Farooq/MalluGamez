@@ -40,10 +40,16 @@ async function runTests() {
   const tmpDbPath = path.join(os.tmpdir(), `scene-freeze-test-${Date.now()}.json`);
   const db = new SceneFreezeDatabase(tmpDbPath);
   const stats = db.getStats();
-  assert.strictEqual(stats.schema_version, 2, 'Should migrate to schema v2');
-  assert.ok(stats.applied_migrations.includes('002_movie_library_and_seed'), 'Should run migration 002');
-  assert.ok(stats.active_movies >= 50, `Expected >= 50 verified active Malayalam movies, got ${stats.active_movies}`);
-  console.log(`[PASS] Migrated & seeded ${stats.active_movies} verified full Malayalam movies.`);
+  assert.strictEqual(stats.schema_version, 3, 'Should migrate to schema v3');
+  assert.ok(stats.applied_migrations.includes('003_expand_300_movies'), 'Should run migration 003');
+  assert.ok(stats.total_movies >= 355, `Expected >= 355 total Malayalam movies (53 + 305), got ${stats.total_movies}`);
+  assert.ok(stats.active_movies >= 255, `Expected >= 255 verified playable active movies, got ${stats.active_movies}`);
+  assert.ok(stats.unverified_movies > 0 && stats.unavailable_movies > 0, 'Should track unverified & unavailable separately');
+  for (const active of db.listActiveMovies()) {
+    assert.strictEqual(active.verification_status, 'verified_playable', 'Active pool must only contain verified_playable movies');
+    assert.ok(active.youtube_video_id, 'Active pool movies must have a YouTube video ID');
+  }
+  console.log(`[PASS] Migrated & seeded ${stats.total_movies} total (${stats.active_movies} verified playable, ${stats.unverified_movies} unverified, ${stats.unavailable_movies} unavailable, ${stats.movies_with_subtitles} with CC).`);
 
   // 2. Admin movie CRUD without any timestamp fields
   const created = db.createMovie({

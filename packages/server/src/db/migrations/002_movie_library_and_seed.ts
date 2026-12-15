@@ -1,4 +1,8 @@
-import { SEED_MALAYALAM_MOVIES } from '../seedMalayalamMovies';
+import {
+  SEED_MALAYALAM_MOVIES,
+  type MovieSubtitleStatus,
+  type MovieVerificationStatus,
+} from '../seedMalayalamMovies';
 import type { SceneFreezeDbSchema, SceneFreezeMovieRecord } from './001_init_scene_freeze';
 
 export interface SceneFreezeMovieV2Record {
@@ -7,12 +11,16 @@ export interface SceneFreezeMovieV2Record {
   original_title: string;
   release_year: number;
   language: 'Malayalam';
+  actors?: string[];
   director?: string;
+  genre?: string;
   youtube_video_id: string;
   duration_seconds?: number;
   accepted_english_answers: string[];
   accepted_malayalam_answers: string[];
   aliases: string[]; // combined union of English & Malayalam variations for backend validation
+  verification_status: MovieVerificationStatus;
+  subtitle_status: MovieSubtitleStatus;
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -70,12 +78,16 @@ export function applyMigration002(db: SceneFreezeDbSchema | SceneFreezeDbSchemaV
       original_title: m.original_title || m.title,
       release_year: m.release_year,
       language: 'Malayalam',
+      actors: Array.isArray(existingV2.actors) ? existingV2.actors : undefined,
       director: m.director,
+      genre: typeof existingV2.genre === 'string' ? existingV2.genre : undefined,
       youtube_video_id: vid,
       duration_seconds: existingV2.duration_seconds,
       accepted_english_answers: cleanEng,
       accepted_malayalam_answers: cleanMal,
       aliases: dedup([m.title, m.original_title, ...cleanEng, ...cleanMal]),
+      verification_status: existingV2.verification_status ?? (vid ? 'verified_playable' : 'unverified'),
+      subtitle_status: existingV2.subtitle_status ?? 'unknown',
       is_active: typeof existingV2.is_active === 'boolean' ? existingV2.is_active : true,
       created_at: m.created_at || now,
       updated_at: m.updated_at || now,
@@ -97,7 +109,9 @@ export function applyMigration002(db: SceneFreezeDbSchema | SceneFreezeDbSchemaV
       original_title: seed.original_title,
       release_year: seed.release_year,
       language: 'Malayalam',
+      actors: seed.actors,
       director: seed.director,
+      genre: seed.genre,
       youtube_video_id: seed.youtube_video_id,
       duration_seconds: seed.duration_seconds,
       accepted_english_answers: dedup(seed.accepted_english_answers),
@@ -108,7 +122,9 @@ export function applyMigration002(db: SceneFreezeDbSchema | SceneFreezeDbSchemaV
         ...seed.accepted_english_answers,
         ...seed.accepted_malayalam_answers,
       ]),
-      is_active: true,
+      verification_status: seed.verification_status ?? 'verified_playable',
+      subtitle_status: seed.subtitle_status ?? 'none',
+      is_active: seed.is_active ?? true,
       created_at: now,
       updated_at: now,
     };

@@ -87,6 +87,14 @@ export default function YouTubeFramePlayer({
 
   const seekCleanupRef = useRef<(() => void) | null>(null);
 
+  function disableCaptions(targetPlayer: any) {
+    if (!targetPlayer) return;
+    try { targetPlayer.setOption?.('captions', 'track', {}); } catch { /* ignore */ }
+    try { targetPlayer.setOption?.('cc', 'track', {}); } catch { /* ignore */ }
+    try { targetPlayer.unloadModule?.('captions'); } catch { /* ignore */ }
+    try { targetPlayer.unloadModule?.('cc'); } catch { /* ignore */ }
+  }
+
   function startSeekToTimestamp(targetSeconds: number) {
     const player = playerRef.current;
     if (!player || !readyRef.current || seekSettledRef.current) return;
@@ -104,7 +112,9 @@ export default function YouTubeFramePlayer({
 
     try {
       player.mute();
+      disableCaptions(player);
       player.loadVideoById({ videoId, startSeconds: targetSeconds });
+      disableCaptions(player);
     } catch {
       try {
         player.seekTo(targetSeconds, true);
@@ -139,6 +149,7 @@ export default function YouTubeFramePlayer({
             // Step B: Issue pause and wait for PAUSED (2) confirmation BEFORE revealing!
             pauseIssued = true;
             setPhaseLabel('pausing');
+            disableCaptions(player);
             player.mute();
             player.pauseVideo();
             checkTimer = setTimeout(pollSeek, 150);
@@ -147,6 +158,7 @@ export default function YouTubeFramePlayer({
         } else {
           // Step C: Confirm PAUSED (2) before flipping opacity: 0 -> 1
           if (st === 2) {
+            disableCaptions(player);
             const landed = Number(player.getCurrentTime?.() ?? targetSeconds);
             const vData = player.getVideoData?.();
             seekSettledRef.current = true;
@@ -250,6 +262,7 @@ export default function YouTubeFramePlayer({
             fs: 0,
             modestbranding: 1,
             rel: 0,
+            cc_load_policy: 0,
             iv_load_policy: 3,
             playsinline: 1,
             origin: window.location.origin,
@@ -267,6 +280,7 @@ export default function YouTubeFramePlayer({
                   }
                 }
                 event.target.mute();
+                disableCaptions(event.target);
               } catch {
                 // ignore
               }
@@ -286,9 +300,14 @@ export default function YouTubeFramePlayer({
               };
               metaPollTimer = setTimeout(checkMeta, 250);
             },
+            onApiChange: (event: any) => {
+              if (destroyed) return;
+              disableCaptions(event.target);
+            },
             onStateChange: (event: any) => {
               if (destroyed) return;
               const targetPlayer = event.target;
+              disableCaptions(targetPlayer);
               if (!previewMode) {
                 try {
                   const iframe = targetPlayer.getIframe?.();
